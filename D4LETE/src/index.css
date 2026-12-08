@@ -1,0 +1,80 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    font-family: "Inter", system-ui, -apple-system, sans-serif;
+    user-select: none;
+  }
+}
+
+/* Custom Obsidian Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.25);
+}
+
+.app-shell {
+  background:
+    radial-gradient(ellipse 80% 45% at 50% -15%, rgba(255, 255, 255, 0.085), transparent 65%),
+    linear-gradient(180deg, #070709 0%, #040405 100%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.glass-panel {
+  background: rgba(12, 12, 14, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  backdrop-filter: blur(18px);
+}
+
+.chrome-text {
+  background: linear-gradient(180deg, #ffffff 0%, #c8c8d0 55%, #8a8a96 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.metallic-btn {
+  background: linear-gradient(180deg, #ffffff 0%, #d8d8df 100%);
+  color: #050506;
+  box-shadow: 0 0 24px rgba(255, 255, 255, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.metallic-btn:hover {
+  background: linear-gradient(180deg, #ffffff 0%, #ededf2 100%);
+  box-shadow: 0 0 32px rgba(255, 255, 255, 0.24), inset 0 1px 0 rgba(255, 255, 255, 1);
+}
+
+@keyframes radar-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-radar {
+  animation: radar-spin 8s linear infinite;
+}

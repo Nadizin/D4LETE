@@ -1,0 +1,28 @@
+# Upstream reference
+Bulk-Crap-Uninstaller/
+
+# Rust & Node build outputs (anywhere in repo)
+**/target/
+**/node_modules/
+**/*.rs.bk
+
+# .NET build outputs
+**/bin/
+**/obj/
+D4LETE/BcuBridge/out/
+
+# Release / distribution artifacts (published via GitHub Releases)
+D4LETE/Release/
+dist/
+*.zip
+*.exe
+
+# IDE / OS / temp files
+.vs/
+.vscode/
+*.user
+*.suo
+*.pdb
+*.log
+Thumbs.db
+desktop.ini
