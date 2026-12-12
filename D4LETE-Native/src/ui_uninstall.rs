@@ -4,19 +4,18 @@ use crate::{
     icons, theme, BgResult, D4leteApp, JunkCleanMode, UninstallModalState, UninstallStage,
 };
 use egui::{
-    vec2, Align, Color32, CornerRadius, FontId, Frame, Id, Label, Layout, Margin,
-    Order, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
+    pos2, vec2, Align, Color32, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Order,
+    RichText, ScrollArea, Sense, Shape, Stroke, Vec2,
 };
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 impl D4leteApp {
-    fn render_clean_mode_radios(
+    fn render_mode_selector(
         ui: &mut egui::Ui,
-        modal: &mut UninstallModalState,
-        apply_to_junk: bool,
-    ) {
+        current: JunkCleanMode,
+    ) -> Option<JunkCleanMode> {
         let mut chosen: Option<JunkCleanMode> = None;
         Frame::NONE
             .fill(Color32::from_rgb(15, 15, 20))
@@ -27,69 +26,106 @@ impl D4leteApp {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 9.0;
                     ui.label(
-                        RichText::new("Nível:")
+                        RichText::new("Modo:")
                             .font(FontId::monospace(9.5))
                             .color(theme::TEXT_MUTED),
                     );
-                    if theme::labeled_radio(
-                        ui,
-                        modal.clean_mode == Some(JunkCleanMode::Leve),
-                        theme::ACCENT_EMERALD,
-                        "Leve",
-                    )
-                    .on_hover_text(
-                        "Seleciona apenas resíduos seguros (alta confiança, sem risco).",
-                    )
-                    .clicked()
-                    {
-                        chosen = Some(JunkCleanMode::Leve);
-                    }
-                    if theme::labeled_radio(
-                        ui,
-                        modal.clean_mode == Some(JunkCleanMode::Moderado),
-                        theme::ACCENT_AMBER,
-                        "Moderado",
-                    )
-                    .on_hover_text(
-                        "Seleciona resíduos seguros e moderados (inclui itens compartilhados para revisar).",
-                    )
-                    .clicked()
-                    {
-                        chosen = Some(JunkCleanMode::Moderado);
-                    }
-                    if theme::labeled_radio(
-                        ui,
-                        modal.clean_mode == Some(JunkCleanMode::Agressivo),
-                        theme::ACCENT_RED,
-                        "Agressivo",
-                    )
-                    .on_hover_text(
-                        "Seleciona TUDO encontrado, incluindo itens de baixa confiança (pode apagar dados ou ajustes compartilhados).",
-                    )
-                    .clicked()
-                    {
-                        chosen = Some(JunkCleanMode::Agressivo);
+                    for mode in [
+                        JunkCleanMode::Seguro,
+                        JunkCleanMode::Moderado,
+                        JunkCleanMode::Avancado,
+                    ] {
+                        if theme::labeled_radio(
+                            ui,
+                            current == mode,
+                            mode.accent(),
+                            mode.label(),
+                        )
+                        .on_hover_text(format!("{}\n\n{}", mode.short_desc(), mode.long_desc()))
+                        .clicked()
+                        {
+                            chosen = Some(mode);
+                        }
                     }
                 });
             });
-
-        if let Some(mode) = chosen {
-            modal.clean_mode = Some(mode);
-            if mode == JunkCleanMode::Agressivo {
-                modal.hide_low_confidence = false;
-            }
-            if apply_to_junk {
-                modal.selected_junk = modal
-                    .junk
-                    .iter()
-                    .filter(|j| mode.matches(j))
-                    .map(|j| j.id.clone())
-                    .collect();
-            }
-        }
+        chosen
     }
 
-    fn render_junk_stepper(ui: &mut egui::Ui, stage: UninstallStage, is_junk_only: bool) {
+    /// Re-applies a mode preset to the current step only. Manual tweaks made in the
+    /// other step are preserved.
+    fn apply_mode_to_step(
+        modal: &mut UninstallModalState,
+        mode: JunkCleanMode,
+        is_registry_step: bool,
+    ) {
+        let mut step_ids: HashSet<String> = HashSet::new();
+        let mut allowed: HashSet<String> = HashSet::new();
+        for item in &modal.junk {
+            let in_step = if is_registry_step {
+                item.kind == "registry"
+            } else {
+                item.kind != "registry"
+            };
+            if in_step {
+                step_ids.insert(item.id.clone());
+                if mode.matches(item) {
+                    allowed.insert(item.id.clone());
+                }
+            }
+        }
+        modal
+            .selected_junk
+            .retain(|id| !step_ids.contains(id) || allowed.contains(id));
+        modal.selected_junk.extend(allowed);
+    }
+
+    fn select_all_in_step(
+        modal: &mut UninstallModalState,
+        is_registry_step: bool,
+        search: &str,
+        respect_search: bool,
+    ) {
+        let q = search.trim().to_lowercase();
+        let ids: Vec<String> = modal
+            .junk
+            .iter()
+            .filter(|j| {
+                let in_step = if is_registry_step {
+                    j.kind == "registry"
+                } else {
+                    j.kind != "registry"
+                };
+                if !in_step || !modal.clean_mode.matches(j) {
+                    return false;
+                }
+                if respect_search && !q.is_empty() && !junk_matches_search(j, &q) {
+                    return false;
+                }
+                true
+            })
+            .map(|j| j.id.clone())
+            .collect();
+        modal.selected_junk.extend(ids);
+    }
+
+    fn clear_selection_in_step(modal: &mut UninstallModalState, is_registry_step: bool) {
+        let ids: Vec<String> = modal
+            .junk
+            .iter()
+            .filter(|j| {
+                if is_registry_step {
+                    j.kind == "registry"
+                } else {
+                    j.kind != "registry"
+                }
+            })
+            .map(|j| j.id.clone())
+            .collect();
+        modal.selected_junk.retain(|id| !ids.contains(id));
+    }
+
+    fn render_junk_stepper(ui: &mut egui::Ui, stage: UninstallStage, _is_junk_only: bool) {
         let step = match stage {
             UninstallStage::ReviewJunkFiles | UninstallStage::CleaningJunkFiles => 1,
             UninstallStage::ReviewJunkRegistry | UninstallStage::CleaningJunkRegistry => 2,
@@ -100,19 +136,11 @@ impl D4leteApp {
             return;
         }
 
-        let steps = if is_junk_only {
-            vec![
-                (1, "1. Arquivos e Pastas"),
-                (2, "2. Registro do Windows"),
-                (3, "3. Concluído"),
-            ]
-        } else {
-            vec![
-                (1, "1. Arquivos Restantes"),
-                (2, "2. Registro do Windows"),
-                (3, "3. Concluído"),
-            ]
-        };
+        let steps = [
+            (1, "1. Arquivos"),
+            (2, "2. Registro"),
+            (3, "3. Concluído"),
+        ];
 
         Frame::NONE
             .fill(Color32::from_rgb(13, 13, 18))
@@ -222,406 +250,1272 @@ impl D4leteApp {
         });
     }
 
-    fn render_junk_step_list(
+}
+
+#[derive(Default)]
+struct JunkStepAction {
+    delete_ids: Option<Vec<String>>,
+    finish: bool,
+    back: bool,
+    export_ids: Option<Vec<String>>,
+}
+
+fn junk_matches_search(item: &JunkItem, q: &str) -> bool {
+    item.name.to_lowercase().contains(q)
+        || item.category.to_lowercase().contains(q)
+        || item.app_name.to_lowercase().contains(q)
+}
+
+fn confidence_badge(conf: &str) -> (&'static str, Color32) {
+    match conf {
+        "VeryGood" => ("ALTA", theme::ACCENT_EMERALD),
+        "Good" => ("BOA", theme::TEXT_SILVER),
+        "Questionable" => ("REVISAR", theme::ACCENT_AMBER),
+        "Unknown" => ("BAIXA", Color32::from_rgb(192, 132, 252)),
+        _ => ("RISCO", theme::ACCENT_RED),
+    }
+}
+
+fn junk_tooltip(item: &JunkItem) -> String {
+    let mut text = item.name.clone();
+    if !item.category.is_empty() {
+        text.push_str(&format!("\nOrigem: {}", item.category));
+    }
+    if !item.app_name.is_empty() {
+        text.push_str(&format!("\nAplicativo: {}", item.app_name));
+    }
+    if !item.confidence_reasons.is_empty() {
+        text.push_str(&format!(
+            "\nConfiança ({}):\n• {}",
+            item.confidence_raw,
+            item.confidence_reasons.join("\n• ")
+        ));
+    }
+    text
+}
+
+/// Drops files/folders that are already inside another selected folder.
+fn effective_file_ids(modal: &UninstallModalState, selected: &[String]) -> Vec<String> {
+    let selected_items: Vec<&JunkItem> = selected
+        .iter()
+        .filter_map(|id| modal.junk.iter().find(|j| &j.id == id))
+        .collect();
+    let folders: Vec<&str> = selected_items
+        .iter()
+        .filter(|j| j.sub_kind == "folder")
+        .map(|j| j.name.as_str())
+        .collect();
+    selected_items
+        .iter()
+        .filter(|j| {
+            !folders
+                .iter()
+                .any(|f| j.name.as_str() != *f && crate::path_is_child_of(&j.name, f))
+        })
+        .map(|j| j.id.clone())
+        .collect()
+}
+
+/// Drops registry entries already covered by a selected parent key.
+fn effective_registry_ids(modal: &UninstallModalState, selected: &[String]) -> Vec<String> {
+    let selected_items: Vec<&JunkItem> = selected
+        .iter()
+        .filter_map(|id| modal.junk.iter().find(|j| &j.id == id))
+        .collect();
+    let keys: Vec<(&str, &str)> = selected_items
+        .iter()
+        .filter(|j| j.sub_kind == "reg_key")
+        .map(|j| (j.id.as_str(), crate::registry_key_part(&j.name).0))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for item in selected_items {
+        let (key_path, _) = crate::registry_key_part(&item.name);
+        if item.sub_kind == "reg_value" {
+            if keys
+                .iter()
+                .any(|(_, key)| key.eq_ignore_ascii_case(key_path))
+            {
+                continue;
+            }
+        } else if keys.iter().any(|(id, key)| {
+            *id != item.id
+                && (key.eq_ignore_ascii_case(key_path)
+                    || crate::path_is_child_of(key_path, key))
+        }) {
+            continue;
+        }
+        if seen.insert(item.id.clone()) {
+            out.push(item.id.clone());
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct RegBuild {
+    label: String,
+    path: String,
+    item_id: Option<String>,
+    confidence: String,
+    is_value: bool,
+    tooltip: String,
+    children: BTreeMap<String, RegBuild>,
+}
+
+struct RegNode {
+    label: String,
+    path: String,
+    item_id: Option<String>,
+    confidence: String,
+    is_value: bool,
+    tooltip: String,
+    children: Vec<RegNode>,
+}
+
+fn insert_reg_item(root: &mut BTreeMap<String, RegBuild>, item: &JunkItem) {
+    let (key_path, is_value) = crate::registry_key_part(&item.name);
+    let value_name = if is_value {
+        item.name
+            .rsplit_once(" => ")
+            .map(|(_, value)| value)
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    let segments: Vec<&str> = key_path.split('\\').filter(|s| !s.is_empty()).collect();
+    let tooltip = junk_tooltip(item);
+    insert_reg_segments(
+        root, &segments, "", item, is_value, value_name, &tooltip,
+    );
+}
+
+fn insert_reg_segments(
+    children: &mut BTreeMap<String, RegBuild>,
+    segments: &[&str],
+    parent_path: &str,
+    item: &JunkItem,
+    is_value: bool,
+    value_name: &str,
+    tooltip: &str,
+) {
+    let Some((segment, rest)) = segments.split_first() else {
+        return;
+    };
+    let path = if parent_path.is_empty() {
+        (*segment).to_string()
+    } else {
+        format!("{}\\{}", parent_path, segment)
+    };
+    let node = children
+        .entry((*segment).to_string())
+        .or_insert_with(|| RegBuild {
+            label: (*segment).to_string(),
+            path: path.clone(),
+            tooltip: path.clone(),
+            ..Default::default()
+        });
+
+    if rest.is_empty() {
+        if is_value {
+            let value_key = format!("\u{1}{}", value_name);
+            let value_path = format!("{} => {}", path, value_name);
+            let leaf = node
+                .children
+                .entry(value_key)
+                .or_insert_with(|| RegBuild {
+                    label: value_name.to_string(),
+                    path: value_path.clone(),
+                    is_value: true,
+                    tooltip: value_path,
+                    ..Default::default()
+                });
+            leaf.item_id = Some(item.id.clone());
+            leaf.confidence = item.confidence.clone();
+            leaf.tooltip = tooltip.to_string();
+        } else {
+            node.item_id = Some(item.id.clone());
+            node.confidence = item.confidence.clone();
+            node.tooltip = tooltip.to_string();
+        }
+    } else {
+        insert_reg_segments(
+            &mut node.children,
+            rest,
+            &path,
+            item,
+            is_value,
+            value_name,
+            tooltip,
+        );
+    }
+}
+
+fn to_reg_nodes(map: BTreeMap<String, RegBuild>) -> Vec<RegNode> {
+    let mut nodes: Vec<RegNode> = map
+        .into_values()
+        .map(|build| RegNode {
+            label: build.label,
+            path: build.path,
+            item_id: build.item_id,
+            confidence: build.confidence,
+            is_value: build.is_value,
+            tooltip: build.tooltip,
+            children: to_reg_nodes(build.children),
+        })
+        .collect();
+    nodes.sort_by(|a, b| {
+        (a.is_value, a.label.to_lowercase()).cmp(&(b.is_value, b.label.to_lowercase()))
+    });
+    nodes
+}
+
+fn reg_stats(node: &RegNode, selected: &HashSet<String>) -> (usize, usize) {
+    let mut total = 0;
+    let mut checked = 0;
+    if let Some(id) = &node.item_id {
+        total += 1;
+        if selected.contains(id) {
+            checked += 1;
+        }
+    }
+    for child in &node.children {
+        let (child_total, child_checked) = reg_stats(child, selected);
+        total += child_total;
+        checked += child_checked;
+    }
+    (total, checked)
+}
+
+fn reg_ids(node: &RegNode, out: &mut Vec<String>) {
+    if let Some(id) = &node.item_id {
+        out.push(id.clone());
+    }
+    for child in &node.children {
+        reg_ids(child, out);
+    }
+}
+
+fn render_reg_nodes(
+    ui: &mut egui::Ui,
+    nodes: &[RegNode],
+    depth: usize,
+    selected: &mut HashSet<String>,
+    collapsed: &mut HashSet<String>,
+    focused: &mut String,
+) {
+    for node in nodes {
+        let expanded = !collapsed.contains(&node.path);
+        let (total, checked) = reg_stats(node, selected);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add_space(depth as f32 * 13.0);
+
+            if node.children.is_empty() {
+                ui.add_space(12.0);
+            } else {
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(12.0, 17.0), Sense::click());
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if ui.is_rect_visible(rect) {
+                    let center = rect.center();
+                    let points = if expanded {
+                        vec![
+                            pos2(center.x - 3.5, center.y - 2.0),
+                            pos2(center.x + 3.5, center.y - 2.0),
+                            pos2(center.x, center.y + 2.5),
+                        ]
+                    } else {
+                        vec![
+                            pos2(center.x - 2.0, center.y - 3.5),
+                            pos2(center.x - 2.0, center.y + 3.5),
+                            pos2(center.x + 2.5, center.y),
+                        ]
+                    };
+                    ui.painter().add(Shape::convex_polygon(
+                        points,
+                        theme::TEXT_MUTED,
+                        Stroke::NONE,
+                    ));
+                }
+                if response.clicked() {
+                    if expanded {
+                        collapsed.insert(node.path.clone());
+                    } else {
+                        collapsed.remove(&node.path);
+                    }
+                }
+            }
+
+            let state = if total > 0 && checked == total {
+                theme::CheckState::Checked
+            } else if checked > 0 {
+                theme::CheckState::Indeterminate
+            } else {
+                theme::CheckState::Unchecked
+            };
+            if theme::tri_checkbox(ui, state).clicked() {
+                let mut ids = Vec::new();
+                reg_ids(node, &mut ids);
+                if state == theme::CheckState::Checked {
+                    for id in ids {
+                        selected.remove(&id);
+                    }
+                } else {
+                    selected.extend(ids);
+                }
+            }
+
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+            if node.is_value {
+                ui.painter().text(
+                    icon_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "=",
+                    FontId::monospace(11.0),
+                    Color32::from_rgb(192, 132, 252),
+                );
+            } else {
+                icons::draw_registry(
+                    ui.painter(),
+                    icon_rect,
+                    if node.item_id.is_some() {
+                        theme::ACCENT_AMBER
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                );
+            }
+
+            let label_w = (ui.available_width() - 70.0).max(90.0);
+            let label = if node.is_value {
+                format!("= {}", node.label)
+            } else {
+                node.label.clone()
+            };
+            let color = if node.is_value {
+                Color32::from_rgb(192, 132, 252)
+            } else if node.item_id.is_some() {
+                Color32::WHITE
+            } else {
+                theme::TEXT_SILVER
+            };
+            let label_response = ui
+                .allocate_ui_with_layout(
+                    vec2(label_w, 17.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            Label::new(RichText::new(label).size(11.5).color(color))
+                                .truncate()
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text(&node.tooltip)
+                    },
+                )
+                .inner;
+            if label_response.clicked() {
+                *focused = node.path.clone();
+            }
+
+            ui.allocate_ui_with_layout(
+                vec2(62.0, 17.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if node.item_id.is_some() {
+                        let (badge, badge_color) = confidence_badge(&node.confidence);
+                        ui.label(
+                            RichText::new(badge)
+                                .font(FontId::monospace(8.5))
+                                .strong()
+                                .color(badge_color),
+                        );
+                    } else if total > 1 {
+                        ui.label(
+                            RichText::new(format!("({})", total))
+                                .font(FontId::monospace(8.5))
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                },
+            );
+        });
+
+        if expanded && !node.children.is_empty() {
+            render_reg_nodes(
+                ui,
+                &node.children,
+                depth + 1,
+                selected,
+                collapsed,
+                focused,
+            );
+        }
+    }
+}
+
+fn render_junk_step_list(
+    ui: &mut egui::Ui,
+    modal: &mut UninstallModalState,
+    is_registry_step: bool,
+    bridge: &Arc<crate::bridge::BcuBridge>,
+    bg_tx: &std::sync::mpsc::Sender<BgResult>,
+    ctx: &egui::Context,
+    toast_out: &mut Option<(String, bool)>,
+) -> JunkStepAction {
+    if is_registry_step {
+        D4leteApp::render_registry_step(ui, modal, bridge, bg_tx, ctx, toast_out)
+    } else {
+        D4leteApp::render_files_step(ui, modal, bridge, bg_tx, ctx, toast_out)
+    }
+}
+
+fn render_step_mode_row(
+    ui: &mut egui::Ui,
+    modal: &mut UninstallModalState,
+    is_registry_step: bool,
+    search_id: &str,
+    hint: &str,
+    export_clicked: &mut bool,
+) {
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        if let Some(mode) = D4leteApp::render_mode_selector(ui, modal.clean_mode) {
+            chosen = Some(mode);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            D4leteApp::search_box(ui, search_id, &mut modal.junk_search, 190.0, hint);
+            if theme::secondary_button(ui, "Exportar")
+                .on_hover_text("Salva a lista visível em um arquivo .txt para revisão.")
+                .clicked()
+            {
+                *export_clicked = true;
+            }
+        });
+    });
+    if let Some(mode) = chosen {
+        modal.clean_mode = mode;
+        D4leteApp::apply_mode_to_step(modal, mode, is_registry_step);
+    }
+}
+
+fn render_step_selection_row(
+    ui: &mut egui::Ui,
+    modal: &mut UninstallModalState,
+    is_registry_step: bool,
+    visible_label: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(visible_label)
+                .size(10.5)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if theme::secondary_button(ui, "Marcar tudo")
+                .on_hover_text("Marca todos os itens deste passo, respeitando o modo escolhido.")
+                .clicked()
+            {
+                D4leteApp::select_all_in_step(modal, is_registry_step, "", false);
+            }
+            if theme::secondary_button(ui, "Desmarcar")
+                .on_hover_text("Desmarca todos os itens deste passo.")
+                .clicked()
+            {
+                D4leteApp::clear_selection_in_step(modal, is_registry_step);
+            }
+        });
+    });
+}
+
+fn render_mode_banner(
+    ui: &mut egui::Ui,
+    modal: &mut UninstallModalState,
+    hidden: usize,
+    is_registry_step: bool,
+) {
+    if modal.clean_mode == JunkCleanMode::Avancado {
+        Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(248, 113, 113, 18))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(248, 113, 113, 65),
+            ))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(9, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "Modo Avançado: inclui itens de baixa confiança. Revise antes de excluir.",
+                    )
+                    .size(10.5)
+                    .color(theme::ACCENT_RED),
+                );
+            });
+        return;
+    }
+
+    if hidden > 0 {
+        let next = modal.clean_mode.next();
+        let mut switch = false;
+        Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(251, 191, 36, 16))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(251, 191, 36, 55),
+            ))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(9, 3))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} item(ns) oculto(s) no modo {}.",
+                                hidden,
+                                modal.clean_mode.label()
+                            ))
+                            .size(10.5)
+                            .color(theme::ACCENT_AMBER),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::secondary_button(
+                                ui,
+                                &format!("Mudar para {}", next.label()),
+                            )
+                            .clicked()
+                            {
+                                switch = true;
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(if is_registry_step {
+                            "Chaves pai podem incluir valores/subchaves ocultos que também serão apagados."
+                        } else {
+                            "Pastas pai podem incluir arquivos ocultos que também serão apagados."
+                        })
+                        .size(9.5)
+                        .color(Color32::from_rgba_unmultiplied(251, 191, 36, 190)),
+                    );
+                });
+            });
+        if switch {
+            modal.clean_mode = next;
+            D4leteApp::apply_mode_to_step(modal, next, is_registry_step);
+        }
+    }
+}
+
+fn render_step_error(ui: &mut egui::Ui, modal: &mut UninstallModalState) {
+    if let Some(ref error) = modal.error {
+        let error = error.clone();
+        Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(248, 113, 113, 16))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(248, 113, 113, 65),
+            ))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(9, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Falha na operação: {}", error))
+                            .size(10.5)
+                            .color(theme::ACCENT_RED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::secondary_button(ui, "Dispensar").clicked() {
+                            modal.error = None;
+                        }
+                    });
+                });
+            });
+    }
+}
+
+impl D4leteApp {
+    fn render_files_step(
         ui: &mut egui::Ui,
         modal: &mut UninstallModalState,
-        is_registry_step: bool,
         bridge: &Arc<crate::bridge::BcuBridge>,
         bg_tx: &std::sync::mpsc::Sender<BgResult>,
         ctx: &egui::Context,
         toast_out: &mut Option<(String, bool)>,
-    ) -> Option<Vec<String>> {
-        let mut export_ids: Option<Vec<String>> = None;
-        let q = modal.junk_search.trim().to_lowercase();
+    ) -> JunkStepAction {
+        let mut action = JunkStepAction::default();
+        let mut export_clicked = false;
 
-        let step_items: Vec<JunkItem> = modal
+        render_step_mode_row(
+            ui,
+            modal,
+            false,
+            "junk_search_files",
+            "Filtrar caminhos, pastas ou arquivos...",
+            &mut export_clicked,
+        );
+        ui.add_space(3.0);
+
+        let all_files_count = modal
             .junk
             .iter()
-            .filter(|j| {
-                let kind_match = if is_registry_step {
-                    j.kind == "registry"
-                } else {
-                    j.kind != "registry"
-                };
-                if !kind_match {
-                    return false;
-                }
-                if modal.hide_low_confidence && j.confidence_raw < 0 {
-                    return false;
-                }
-                if !q.is_empty()
-                    && !j.name.to_lowercase().contains(&q)
-                    && !j.category.to_lowercase().contains(&q)
-                    && !j.app_name.to_lowercase().contains(&q)
-                {
-                    return false;
-                }
-                true
-            })
+            .filter(|j| j.kind != "registry")
+            .count();
+        let hidden = modal
+            .junk
+            .iter()
+            .filter(|j| j.kind != "registry" && !modal.clean_mode.matches(j))
+            .count();
+        render_step_selection_row(
+            ui,
+            modal,
+            false,
+            &format!(
+                "{} sobra(s) de arquivos e pastas • modo {}",
+                all_files_count,
+                modal.clean_mode.label()
+            ),
+        );
+        render_mode_banner(ui, modal, hidden, false);
+        render_step_error(ui, modal);
+        ui.add_space(4.0);
+
+        let q = modal.junk_search.trim().to_lowercase();
+        let visible: Vec<JunkItem> = modal
+            .junk
+            .iter()
+            .filter(|j| j.kind != "registry")
+            .filter(|j| modal.clean_mode.matches(j))
+            .filter(|j| q.is_empty() || junk_matches_search(j, &q))
             .cloned()
             .collect();
 
-        let total_step_count = modal
-            .junk
-            .iter()
-            .filter(|j| {
-                if is_registry_step {
-                    j.kind == "registry"
-                } else {
-                    j.kind != "registry"
-                }
-            })
-            .count();
+        if export_clicked {
+            action.export_ids = Some(visible.iter().map(|j| j.id.clone()).collect());
+        }
 
-        let step_size_total: i64 = step_items.iter().map(|j| j.size_bytes.max(0)).sum();
+        let table_w = (ui.available_width() - 14.0).max(320.0);
+        let chk_w = 20.0;
+        let icon_w = 18.0;
+        let size_w = 78.0;
+        let date_w = 112.0;
+        let conf_w = 62.0;
+        let gap = 6.0;
+        let path_w = (table_w
+            - chk_w
+            - icon_w
+            - size_w
+            - date_w
+            - conf_w
+            - gap * 5.0
+            - 10.0)
+            .max(100.0);
 
-        // Top controls bar: summary + search + confidence presets + export
-        ui.horizontal(|ui| {
-            let title_str = if is_registry_step {
-                format!("{} chave(s)/valor(es) de Registro", total_step_count)
-            } else {
-                format!(
-                    "{} arquivo(s)/pasta(s) ({})",
-                    total_step_count,
-                    if step_size_total > 0 {
-                        theme::format_bytes(step_size_total)
-                    } else {
-                        "tamanho variável".into()
-                    }
-                )
-            };
-            ui.label(
-                RichText::new(title_str)
-                    .size(12.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::secondary_button(ui, "Exportar")
-                    .on_hover_text("Salva a lista atual de resíduos em um arquivo .txt para revisão.")
-                    .clicked()
-                {
-                    export_ids = Some(step_items.iter().map(|i| i.id.clone()).collect());
-                }
-                if theme::secondary_button(ui, "Nenhum")
-                    .on_hover_text("Desmarca todos os itens visíveis nesta etapa.")
-                    .clicked()
-                {
-                    for j in &step_items {
-                        modal.selected_junk.remove(&j.id);
-                    }
-                    modal.clean_mode = None;
-                }
-                Self::render_clean_mode_radios(ui, modal, true);
-            });
-        });
-
-        ui.add_space(6.0);
-
-        // Search & hide low confidence filter
-        ui.horizontal(|ui| {
-            let sw = (ui.available_width() - 210.0).max(160.0);
-            Self::search_box(
-                ui,
-                if is_registry_step {
-                    "junk_search_reg"
-                } else {
-                    "junk_search_files"
-                },
-                &mut modal.junk_search,
-                sw,
-                if is_registry_step {
-                    "Filtrar chaves ou valores do Registro..."
-                } else {
-                    "Filtrar caminhos, pastas ou arquivos..."
-                },
-            );
-            ui.add_space(8.0);
-            theme::labeled_checkbox_tip(
-                ui,
-                &mut modal.hide_low_confidence,
-                "Ocultar baixa confiança",
-                "Esconde itens com menor certeza de vínculo ao aplicativo para evitar exclusões acidentais.",
-            );
-        });
-
-        if modal.clean_mode == Some(JunkCleanMode::Agressivo) {
-            ui.add_space(4.0);
-            Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(248, 113, 113, 18))
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    Color32::from_rgba_unmultiplied(248, 113, 113, 65),
-                ))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(9, 4))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(
-                            "Modo Agressivo: todos os itens foram selecionados, incluindo baixa confiança. Revise antes de apagar — pode haver risco para outros apps.",
-                        )
-                        .size(10.5)
-                        .color(theme::ACCENT_RED),
+        Frame::NONE
+            .fill(Color32::from_rgb(12, 12, 16))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(5, 2))
+            .show(ui, |ui| {
+                ui.set_width(table_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.add_space(chk_w);
+                    ui.add_space(icon_w);
+                    ui.allocate_ui_with_layout(
+                        vec2(path_w, 15.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_min_width(path_w);
+                            ui.label(
+                                RichText::new("CAMINHO")
+                                    .font(FontId::monospace(8.5))
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        vec2(size_w, 15.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.set_min_width(size_w);
+                            ui.label(
+                                RichText::new("TAMANHO")
+                                    .font(FontId::monospace(8.5))
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        vec2(date_w, 15.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.set_min_width(date_w);
+                            ui.label(
+                                RichText::new("DATA")
+                                    .font(FontId::monospace(8.5))
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        vec2(conf_w, 15.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.set_min_width(conf_w);
+                            ui.label(
+                                RichText::new("CONFIANÇA")
+                                    .font(FontId::monospace(8.5))
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        },
                     );
                 });
-        }
+            });
+        ui.add_space(2.0);
 
-        ui.add_space(6.0);
-
-        let mut scroll_h = if is_registry_step && modal.files_deleted_count > 0 {
-            215.0
-        } else {
-            245.0
-        };
-        if modal.clean_mode == Some(JunkCleanMode::Agressivo) {
-            scroll_h -= 28.0;
-        }
-
-        if step_items.is_empty() {
-            Frame::NONE
-                .fill(theme::BG_CARD)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.set_height(scroll_h - 36.0);
+        let list_h = (ui.available_height() - 66.0).max(120.0);
+        let mut open_id: Option<String> = None;
+        ScrollArea::vertical()
+            .id_salt("modal_junk_files_scroll_v2")
+            .max_height(list_h)
+            .min_scrolled_height(list_h)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if visible.is_empty() {
+                    ui.set_min_height((list_h - 8.0).max(80.0));
                     ui.vertical_centered(|ui| {
-                        ui.add_space(45.0);
+                        ui.add_space(30.0);
+                        let message = if all_files_count == 0 {
+                            "Nenhuma sobra de arquivo ou pasta encontrada."
+                        } else if hidden > 0 {
+                            "Nenhum item visível no modo atual. Há itens ocultos."
+                        } else if !q.is_empty() {
+                            "Nenhum item corresponde à busca."
+                        } else {
+                            "Nenhum item disponível para exclusão."
+                        };
                         ui.label(
-                            RichText::new(if total_step_count == 0 {
-                                if is_registry_step {
-                                    "Nenhum resíduo de Registro encontrado."
-                                } else {
-                                    "Nenhum arquivo ou pasta restante encontrado."
-                                }
-                            } else {
-                                "Nenhum item visível para os filtros atuais (desmarque 'Ocultar baixa confiança' ou limpe a busca)."
-                            })
-                            .size(12.5)
-                            .color(theme::TEXT_MUTED),
+                            RichText::new(message)
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
                         );
+                        ui.add_space(8.0);
+                        if hidden > 0 && modal.clean_mode != JunkCleanMode::Avancado {
+                            let next = modal.clean_mode.next();
+                            if theme::primary_button(
+                                ui,
+                                &format!("Ver itens no modo {}", next.label()),
+                            )
+                            .clicked()
+                            {
+                                modal.clean_mode = next;
+                                Self::apply_mode_to_step(modal, next, false);
+                            }
+                        } else if !q.is_empty()
+                            && theme::secondary_button(ui, "Limpar busca").clicked()
+                        {
+                            modal.junk_search.clear();
+                        }
                     });
-                });
-        } else {
-            ScrollArea::vertical()
-                .id_salt(if is_registry_step {
-                    "modal_junk_reg_scroll"
                 } else {
-                    "modal_junk_files_scroll"
-                })
-                .max_height(scroll_h)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        for j in &step_items {
-                            let mut chk = modal.selected_junk.contains(&j.id);
-                            Frame::NONE
-                                .fill(if chk {
-                                    Color32::from_rgb(20, 22, 30)
+                    for (idx, item) in visible.iter().enumerate() {
+                        let selected = modal.selected_junk.contains(&item.id);
+                        let mut checked = selected;
+                        let fill = if selected {
+                            theme::BG_SELECTED
+                        } else if idx % 2 == 0 {
+                            theme::BG_CARD
+                        } else {
+                            Color32::from_rgb(13, 13, 17)
+                        };
+                        let tooltip = junk_tooltip(item);
+                        Frame::NONE
+                            .fill(fill)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected {
+                                    Color32::from_rgb(62, 66, 82)
                                 } else {
-                                    theme::BG_CARD
-                                })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if chk {
-                                        Color32::from_rgb(66, 70, 88)
+                                    Color32::from_rgb(24, 24, 30)
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(5, 2))
+                            .show(ui, |ui| {
+                                ui.set_width(table_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    theme::checkbox(ui, &mut checked);
+                                    let (icon_rect, _) = ui
+                                        .allocate_exact_size(vec2(icon_w, 16.0), Sense::hover());
+                                    if item.sub_kind == "folder" {
+                                        icons::draw_folder(
+                                            ui.painter(),
+                                            icon_rect,
+                                            theme::ACCENT_SKY,
+                                        );
                                     } else {
-                                        Color32::from_rgb(24, 24, 30)
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(7))
-                                .inner_margin(Margin::symmetric(9, 5))
-                                .show(ui, |ui| {
-                                    let row_w = ui.available_width();
-                                    ui.allocate_ui_with_layout(
-                                        vec2(row_w, 28.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            if theme::checkbox(ui, &mut chk) {
-                                                if chk {
-                                                    modal.selected_junk.insert(j.id.clone());
-                                                } else {
-                                                    modal.selected_junk.remove(&j.id);
-                                                }
-                                                modal.clean_mode = None;
-                                            }
-
-                                            // Type pill
-                                            let (type_lbl, type_col) = match j.sub_kind.as_str() {
-                                                "folder" => ("PASTA", theme::ACCENT_SKY),
-                                                "file" => ("ARQUIVO", theme::TEXT_SILVER),
-                                                "reg_key" => ("CHAVE", theme::ACCENT_AMBER),
-                                                "reg_value" => ("VALOR", Color32::from_rgb(192, 132, 252)),
-                                                "startup" => ("INÍCIO", theme::ACCENT_EMERALD),
-                                                "process" => ("CMD", theme::ACCENT_RED),
-                                                _ => ("ITEM", theme::TEXT_MUTED),
-                                            };
-                                            let (tp_rect, _) = ui.allocate_exact_size(
-                                                vec2(52.0, 18.0),
-                                                Sense::hover(),
-                                            );
-                                            ui.painter().rect(
-                                                tp_rect,
-                                                CornerRadius::same(4),
-                                                Color32::from_rgb(24, 24, 32),
-                                                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
-                                                StrokeKind::Inside,
-                                            );
-                                            ui.painter().text(
-                                                tp_rect.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                type_lbl,
-                                                FontId::monospace(8.5),
-                                                type_col,
-                                            );
-
-                                            // Name + Category subtitle
-                                            let right_reserve = if is_registry_step { 142.0 } else { 196.0 };
-                                            let mid_w = (ui.available_width() - right_reserve).max(110.0);
-                                            let tooltip_text = if j.confidence_reasons.is_empty() {
-                                                format!("{}\nOrigem: {}", j.name, j.category)
-                                            } else {
-                                                format!(
-                                                    "{}\nOrigem: {}\nPontuação ({}):\n• {}",
-                                                    j.name,
-                                                    j.category,
-                                                    j.confidence_raw,
-                                                    j.confidence_reasons.join("\n• ")
-                                                )
-                                            };
-
-                                            ui.allocate_ui_with_layout(
-                                                vec2(mid_w, 26.0),
-                                                Layout::top_down(Align::Min),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                                    ui.add(
-                                                        Label::new(
-                                                            RichText::new(&j.name)
-                                                                .font(FontId::monospace(10.5))
-                                                                .color(Color32::WHITE),
-                                                        )
-                                                        .truncate(),
-                                                    )
-                                                    .on_hover_text(&tooltip_text);
-                                                    let sub = if j.app_name.is_empty() {
-                                                        j.category.clone()
-                                                    } else {
-                                                        format!("{} • {}", j.app_name, j.category)
-                                                    };
-                                                    ui.add(
-                                                        Label::new(
-                                                            RichText::new(sub)
-                                                                .size(10.0)
-                                                                .color(theme::TEXT_MUTED),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                },
-                                            );
-
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
-
-                                                    if theme::icon_button(
-                                                        ui,
-                                                        vec2(22.0, 22.0),
-                                                        false,
-                                                        |p, r, c| icons::draw_copy(p, r, c),
-                                                    )
-                                                    .on_hover_text("Copiar caminho")
-                                                    .clicked()
-                                                    {
-                                                        ctx.copy_text(j.name.clone());
-                                                        *toast_out = Some((
-                                                            "Caminho copiado para a área de transferência.".into(),
-                                                            false,
-                                                        ));
-                                                    }
-
-                                                    if theme::icon_button(
-                                                        ui,
-                                                        vec2(22.0, 22.0),
-                                                        false,
-                                                        |p, r, c| {
-                                                            if is_registry_step {
-                                                                icons::draw_registry(p, r, c);
+                                        icons::draw_file(
+                                            ui.painter(),
+                                            icon_rect,
+                                            theme::TEXT_SILVER,
+                                        );
+                                    }
+                                    let path_response = ui
+                                        .allocate_ui_with_layout(
+                                            vec2(path_w, 16.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(path_w);
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new(&item.name)
+                                                            .font(FontId::monospace(10.0))
+                                                            .color(if selected {
+                                                                Color32::WHITE
                                                             } else {
-                                                                icons::draw_folder(p, r, c);
-                                                            }
-                                                        },
+                                                                theme::TEXT_SILVER
+                                                            }),
                                                     )
-                                                    .on_hover_text(if is_registry_step {
-                                                        "Abrir no Editor de Registro"
-                                                    } else {
-                                                        "Abrir no Explorer"
-                                                    })
-                                                    .clicked()
-                                                    {
-                                                        let b = Arc::clone(bridge);
-                                                        let tx = bg_tx.clone();
-                                                        let jid = j.id.clone();
-                                                        std::thread::spawn(move || {
-                                                            if let Err(e) = b.call(
-                                                                "open_junk_item",
-                                                                json!({ "id": jid }),
-                                                            ) {
-                                                                let _ = tx.send(BgResult::Toast(e, true));
-                                                            }
-                                                        });
-                                                    }
-
-                                                    let (conf_lbl, conf_col) = match j.confidence.as_str() {
-                                                        "VeryGood" => ("M. SEGURA", theme::ACCENT_EMERALD),
-                                                        "Good" => ("SEGURA", theme::TEXT_SILVER),
-                                                        "Questionable" => ("REVISAR", theme::ACCENT_AMBER),
-                                                        _ => ("BAIXA", theme::ACCENT_RED),
-                                                    };
-                                                    ui.allocate_ui_with_layout(
-                                                        vec2(62.0, 18.0),
-                                                        Layout::right_to_left(Align::Center),
-                                                        |ui| {
-                                                            ui.label(
-                                                                RichText::new(conf_lbl)
-                                                                    .font(FontId::monospace(9.0))
-                                                                    .strong()
-                                                                    .color(conf_col),
-                                                            );
-                                                        },
-                                                    );
-
-                                                    if !is_registry_step {
-                                                        ui.allocate_ui_with_layout(
-                                                            vec2(52.0, 18.0),
-                                                            Layout::right_to_left(Align::Center),
-                                                            |ui| {
-                                                                ui.label(
-                                                                    RichText::new(theme::format_bytes(j.size_bytes))
-                                                                        .font(FontId::monospace(9.5))
-                                                                        .color(theme::TEXT_MUTED),
-                                                                );
-                                                            },
-                                                        );
-                                                    }
-                                                },
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&tooltip)
+                                            },
+                                        )
+                                        .inner;
+                                    if path_response.double_clicked() {
+                                        open_id = Some(item.id.clone());
+                                    }
+                                    path_response.context_menu(|ui| {
+                                        if ui.button("Copiar caminho").clicked() {
+                                            ctx.copy_text(item.name.clone());
+                                            *toast_out = Some((
+                                                "Caminho copiado para a área de transferência."
+                                                    .into(),
+                                                false,
+                                            ));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Abrir no Explorer").clicked() {
+                                            open_id = Some(item.id.clone());
+                                            ui.close_menu();
+                                        }
+                                    });
+                                    ui.allocate_ui_with_layout(
+                                        vec2(size_w, 16.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(size_w);
+                                            ui.label(
+                                                RichText::new(theme::format_bytes(
+                                                    item.size_bytes.max(0),
+                                                ))
+                                                .font(FontId::monospace(9.5))
+                                                .color(theme::TEXT_MUTED),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        vec2(date_w, 16.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(date_w);
+                                            ui.label(
+                                                RichText::new(if item.modified.is_empty() {
+                                                    "—"
+                                                } else {
+                                                    &item.modified
+                                                })
+                                                .font(FontId::monospace(9.0))
+                                                .color(theme::TEXT_MUTED),
+                                            );
+                                        },
+                                    );
+                                    let (badge, badge_color) =
+                                        confidence_badge(&item.confidence);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(conf_w, 16.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(conf_w);
+                                            ui.label(
+                                                RichText::new(badge)
+                                                    .font(FontId::monospace(8.5))
+                                                    .strong()
+                                                    .color(badge_color),
                                             );
                                         },
                                     );
                                 });
-                            ui.add_space(2.0);
+                            });
+                        ui.add_space(2.0);
+                        if checked != selected {
+                            if checked {
+                                modal.selected_junk.insert(item.id.clone());
+                            } else {
+                                modal.selected_junk.remove(&item.id);
+                            }
+                        }
+                    }
+                }
+            });
+
+        if let Some(id) = open_id {
+            let bridge = Arc::clone(bridge);
+            let tx = bg_tx.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = bridge.call("open_junk_item", json!({ "id": id })) {
+                    let _ = tx.send(BgResult::Toast(error, true));
+                }
+            });
+        }
+
+        let selected_ids: Vec<String> = visible
+            .iter()
+            .filter(|j| modal.selected_junk.contains(&j.id))
+            .map(|j| j.id.clone())
+            .collect();
+        let effective = effective_file_ids(modal, &selected_ids);
+        let total_folders = visible.iter().filter(|j| j.sub_kind == "folder").count();
+        let total_files = visible.len().saturating_sub(total_folders);
+        let total_size: i64 = visible.iter().map(|j| j.size_bytes.max(0)).sum();
+        let has_registry = modal.junk.iter().any(|j| j.kind == "registry");
+
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                theme::labeled_checkbox_tip(
+                    ui,
+                    &mut modal.send_to_recycle_bin,
+                    "Enviar para a Lixeira (recomendado)",
+                    "Move os arquivos e pastas removidos para a Lixeira em vez de excluir permanentemente.",
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if !effective.is_empty() {
+                        if has_registry {
+                            format!("Excluir ({}) e Abrir Registro  ->", effective.len())
+                        } else {
+                            format!("Excluir ({}) e Finalizar", effective.len())
+                        }
+                    } else if has_registry {
+                        "Abrir Registro  ->".to_string()
+                    } else {
+                        "Finalizar".to_string()
+                    };
+                    let response = if effective.is_empty() {
+                        theme::primary_button(ui, &label)
+                    } else {
+                        theme::danger_button(ui, &label)
+                    };
+                    if response
+                        .on_hover_text(if effective.is_empty() {
+                            "Avança para a etapa do Registro sem remover arquivos."
+                        } else {
+                            "Remove os arquivos marcados e abre a etapa do Registro do Windows."
+                        })
+                        .clicked()
+                    {
+                        action.finish = true;
+                        if !effective.is_empty() {
+                            action.delete_ids = Some(effective.clone());
+                        }
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} selecionado(s) • {} de {} item(ns) visível(is)",
+                        effective.len(),
+                        visible.len(),
+                        all_files_count
+                    ))
+                    .size(10.0)
+                    .color(theme::TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Pastas: {}   Arquivos: {}   Tamanho total: {}",
+                            total_folders,
+                            total_files,
+                            theme::format_bytes(total_size)
+                        ))
+                        .font(FontId::monospace(9.5))
+                        .color(theme::TEXT_SILVER),
+                    );
+                });
+            });
+        });
+
+        action
+    }
+
+    fn render_registry_step(
+        ui: &mut egui::Ui,
+        modal: &mut UninstallModalState,
+        _bridge: &Arc<crate::bridge::BcuBridge>,
+        _bg_tx: &std::sync::mpsc::Sender<BgResult>,
+        _ctx: &egui::Context,
+        _toast_out: &mut Option<(String, bool)>,
+    ) -> JunkStepAction {
+        let mut action = JunkStepAction::default();
+        let mut export_clicked = false;
+
+        render_step_mode_row(
+            ui,
+            modal,
+            true,
+            "junk_search_reg",
+            "Filtrar chaves ou valores do Registro...",
+            &mut export_clicked,
+        );
+        ui.add_space(3.0);
+
+        let all_reg_count = modal
+            .junk
+            .iter()
+            .filter(|j| j.kind == "registry")
+            .count();
+        let hidden = modal
+            .junk
+            .iter()
+            .filter(|j| j.kind == "registry" && !modal.clean_mode.matches(j))
+            .count();
+        render_step_selection_row(
+            ui,
+            modal,
+            true,
+            &format!(
+                "{} chave(s)/valor(es) de Registro • modo {}",
+                all_reg_count,
+                modal.clean_mode.label()
+            ),
+        );
+        render_mode_banner(ui, modal, hidden, true);
+        render_step_error(ui, modal);
+        ui.add_space(4.0);
+
+        let q = modal.junk_search.trim().to_lowercase();
+        let visible: Vec<JunkItem> = modal
+            .junk
+            .iter()
+            .filter(|j| j.kind == "registry")
+            .filter(|j| modal.clean_mode.matches(j))
+            .filter(|j| q.is_empty() || junk_matches_search(j, &q))
+            .cloned()
+            .collect();
+
+        if export_clicked {
+            action.export_ids = Some(visible.iter().map(|j| j.id.clone()).collect());
+        }
+
+        let mut root: BTreeMap<String, RegBuild> = BTreeMap::new();
+        for item in &visible {
+            insert_reg_item(&mut root, item);
+        }
+        let nodes = to_reg_nodes(root);
+
+        let list_h = (ui.available_height() - 96.0).max(120.0);
+        ScrollArea::vertical()
+            .id_salt("modal_junk_reg_scroll_v2")
+            .max_height(list_h)
+            .min_scrolled_height(list_h)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if nodes.is_empty() {
+                    ui.set_min_height((list_h - 8.0).max(80.0));
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(30.0);
+                        let message = if all_reg_count == 0 {
+                            "Nenhuma sobra no Registro encontrada."
+                        } else if hidden > 0 {
+                            "Nenhum item visível no modo atual. Há itens ocultos."
+                        } else if !q.is_empty() {
+                            "Nenhuma chave corresponde à busca."
+                        } else {
+                            "Nenhum item disponível."
+                        };
+                        ui.label(
+                            RichText::new(message)
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
+                        if hidden > 0 && modal.clean_mode != JunkCleanMode::Avancado {
+                            let next = modal.clean_mode.next();
+                            if theme::primary_button(
+                                ui,
+                                &format!("Ver itens no modo {}", next.label()),
+                            )
+                            .clicked()
+                            {
+                                modal.clean_mode = next;
+                                Self::apply_mode_to_step(modal, next, true);
+                            }
+                        } else if !q.is_empty()
+                            && theme::secondary_button(ui, "Limpar busca").clicked()
+                        {
+                            modal.junk_search.clear();
+                        }
+                    });
+                } else {
+                    render_reg_nodes(
+                        ui,
+                        &nodes,
+                        0,
+                        &mut modal.selected_junk,
+                        &mut modal.reg_collapsed,
+                        &mut modal.reg_focused_path,
+                    );
+                }
+            });
+
+        let selected_reg: Vec<String> = modal
+            .junk
+            .iter()
+            .filter(|j| j.kind == "registry" && modal.selected_junk.contains(&j.id))
+            .map(|j| j.id.clone())
+            .collect();
+        let effective = effective_registry_ids(modal, &selected_reg);
+        let selected_keys = effective
+            .iter()
+            .filter(|id| {
+                modal
+                    .junk
+                    .iter()
+                    .find(|j| &j.id == *id)
+                    .map(|j| j.sub_kind == "reg_key")
+                    .unwrap_or(false)
+            })
+            .count();
+        let selected_values = effective.len().saturating_sub(selected_keys);
+        let total_keys = visible.iter().filter(|j| j.sub_kind == "reg_key").count();
+        let total_values = visible.len().saturating_sub(total_keys);
+
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                theme::labeled_checkbox_tip(
+                    ui,
+                    &mut modal.backup_registry,
+                    "Backup (.reg) antes de apagar",
+                    "Salva uma cópia .reg das chaves selecionadas antes de excluí-las.",
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if !effective.is_empty() {
+                        format!("Excluir ({}) e Finalizar", effective.len())
+                    } else {
+                        "Finalizar".to_string()
+                    };
+                    let response = if effective.is_empty() {
+                        theme::primary_button(ui, &label)
+                    } else {
+                        theme::danger_button(ui, &label)
+                    };
+                    if response
+                        .on_hover_text(if effective.is_empty() {
+                            "Conclui a limpeza sem apagar entradas do Registro."
+                        } else {
+                            "Remove as chaves/valores marcados e conclui a limpeza."
+                        })
+                        .clicked()
+                    {
+                        action.finish = true;
+                        if !effective.is_empty() {
+                            action.delete_ids = Some(effective.clone());
+                        }
+                    }
+                    if theme::secondary_button(ui, "<  Voltar")
+                        .on_hover_text("Retorna para as sobras de arquivos e pastas.")
+                        .clicked()
+                    {
+                        action.back = true;
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Chaves: {} de {}   Valores: {} de {}",
+                        selected_keys, total_keys, selected_values, total_values
+                    ))
+                    .font(FontId::monospace(9.5))
+                    .color(theme::TEXT_SILVER),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} item(ns) oculto(s) no modo atual",
+                            hidden
+                        ))
+                        .size(10.0)
+                        .color(theme::TEXT_MUTED),
+                    );
+                });
+            });
+            Frame::NONE
+                .fill(theme::BG_PANEL)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Caminho:")
+                                .font(FontId::monospace(9.0))
+                                .color(theme::TEXT_MUTED),
+                        );
+                        let path = modal.reg_focused_path.clone();
+                        let path_w = (ui.available_width() - 28.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(path_w, 15.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(if path.is_empty() {
+                                            "Clique em uma chave para ver o caminho completo"
+                                        } else {
+                                            path.as_str()
+                                        })
+                                        .font(FontId::monospace(9.5))
+                                        .color(if path.is_empty() {
+                                            theme::TEXT_MUTED
+                                        } else {
+                                            theme::TEXT_SILVER
+                                        }),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(path.as_str());
+                            },
+                        );
+                        if theme::icon_button(ui, vec2(20.0, 20.0), false, |p, r, c| {
+                            icons::draw_copy(p, r, c);
+                        })
+                        .on_hover_text("Copiar caminho")
+                        .clicked()
+                            && !path.is_empty()
+                        {
+                            ui.ctx().copy_text(path);
                         }
                     });
                 });
-        }
+        });
 
-        export_ids
+        action
     }
+}
+
+
+impl D4leteApp {
 
     pub(crate) fn render_uninstall_modal(&mut self, ctx: &egui::Context) {
         let Some(stage) = self.modal.as_ref().map(|m| m.stage) else {
@@ -649,7 +1543,7 @@ impl D4leteApp {
                 );
             });
 
-        let modal_w = (screen.width() - 32.0).clamp(520.0, 740.0);
+        let modal_w = (screen.width() - 32.0).clamp(640.0, 880.0);
         let modal_h = if stage == UninstallStage::Confirm {
             let apps_len = self.modal.as_ref().map(|m| m.apps.len()).unwrap_or(1);
             let (has_running, has_related) = self
@@ -664,22 +1558,18 @@ impl D4leteApp {
                 0.0
             };
             let apps_extra = ((apps_len.saturating_sub(1)) as f32 * 34.0).min(80.0);
-            (388.0 + preflight_h + apps_extra).min(screen.height() - 32.0)
+            (412.0 + preflight_h + apps_extra).min(screen.height() - 32.0)
         } else {
-            (screen.height() - 32.0).clamp(440.0, 560.0)
+            (screen.height() - 32.0).clamp(560.0, 720.0)
         };
 
         let mut close_modal = false;
         let mut trigger_start = false;
-        let mut trigger_clean_files: Option<Vec<String>> = None;
-        let mut skip_files = false;
-        let mut back_to_files = false;
-        let mut trigger_clean_registry: Option<Vec<String>> = None;
-        let mut skip_registry = false;
+        let mut files_action = JunkStepAction::default();
+        let mut registry_action = JunkStepAction::default();
         let mut finish_and_refresh = false;
         let mut add_related_app: Option<AppEntry> = None;
         let mut kill_preflight_pids: Vec<u32> = Vec::new();
-        let mut export_junk_req: Option<Vec<String>> = None;
         let mut pending_toast: Option<(String, bool)> = None;
         let mut open_backup_dir: Option<String> = None;
 
@@ -715,23 +1605,11 @@ impl D4leteApp {
                         UninstallStage::Confirm => "Desinstalar Programas",
                         UninstallStage::Uninstalling => "Executando Desinstaladores",
                         UninstallStage::ScanningJunk => "Analisando Sobras e Resíduos",
-                        UninstallStage::ReviewJunkFiles => {
-                            if modal.is_junk_only {
-                                "Limpeza — Etapa 1: Arquivos e Pastas"
-                            } else {
-                                "Etapa 1 de 2: Limpar Arquivos Restantes"
-                            }
-                        }
+                        UninstallStage::ReviewJunkFiles => "Sobras de arquivos e pastas",
                         UninstallStage::CleaningJunkFiles => "Removendo Arquivos e Pastas",
-                        UninstallStage::ReviewJunkRegistry => {
-                            if modal.is_junk_only {
-                                "Limpeza — Etapa 2: Chaves de Registro"
-                            } else {
-                                "Etapa 2 de 2: Limpar Registro do Windows"
-                            }
-                        }
+                        UninstallStage::ReviewJunkRegistry => "Sobras de itens no Registro",
                         UninstallStage::CleaningJunkRegistry => "Limpando Entradas de Registro",
-                        UninstallStage::Done => "Operação Concluída",
+                        UninstallStage::Done => "Limpeza Concluída",
                     };
                     ui.label(
                         RichText::new(header_title)
@@ -766,6 +1644,27 @@ impl D4leteApp {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(8.0);
+
+                let subtitle = match stage {
+                    UninstallStage::Confirm => {
+                        "Escolha o modo de limpeza. As sobras serão revisadas em duas etapas: arquivos e depois Registro."
+                    }
+                    UninstallStage::ReviewJunkFiles => {
+                        "Etapa 1 de 2 — revise e exclua as sobras de arquivos e pastas. O Registro vem em seguida."
+                    }
+                    UninstallStage::ReviewJunkRegistry => {
+                        "Etapa 2 de 2 — revise as chaves e valores restantes e finalize a limpeza."
+                    }
+                    _ => "",
+                };
+                if !subtitle.is_empty() {
+                    ui.label(
+                        RichText::new(subtitle)
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                }
 
                 Self::render_junk_stepper(ui, stage, modal.is_junk_only);
 
@@ -998,10 +1897,23 @@ impl D4leteApp {
                                 });
                             });
 
+                        ui.add_space(5.0);
+                        ui.label(
+                            RichText::new(
+                                "O modo escolhido define quais sobras aparecem e já vêm marcadas nas etapas seguintes.",
+                            )
+                            .size(10.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+
                         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                             ui.horizontal(|ui| {
                                 if modal.clean_junk {
-                                    Self::render_clean_mode_radios(ui, modal, false);
+                                    if let Some(mode) =
+                                        Self::render_mode_selector(ui, modal.clean_mode)
+                                    {
+                                        modal.clean_mode = mode;
+                                    }
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let start_lbl = if modal.simulate {
@@ -1063,7 +1975,7 @@ impl D4leteApp {
                         });
                     }
                     UninstallStage::ReviewJunkFiles => {
-                        export_junk_req = Self::render_junk_step_list(
+                        files_action = render_junk_step_list(
                             ui,
                             modal,
                             false,
@@ -1072,54 +1984,6 @@ impl D4leteApp {
                             ctx,
                             &mut pending_toast,
                         );
-
-                        let sel_files: Vec<String> = modal
-                            .junk
-                            .iter()
-                            .filter(|j| j.kind != "registry" && modal.selected_junk.contains(&j.id))
-                            .map(|j| j.id.clone())
-                            .collect();
-
-                        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                            ui.horizontal(|ui| {
-                                theme::labeled_checkbox_tip(
-                                    ui,
-                                    &mut modal.send_to_recycle_bin,
-                                    "Enviar para a Lixeira (recomendado)",
-                                    "Envia os arquivos e pastas removidos para a Lixeira em vez de excluir permanentemente.",
-                                );
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if sel_files.is_empty() {
-                                        if theme::primary_button(ui, "Avançar para Registro  ->")
-                                            .on_hover_text("Avança para a etapa 2 (chaves de Registro) sem remover arquivos.")
-                                            .clicked()
-                                        {
-                                            skip_files = true;
-                                        }
-                                    } else {
-                                        if theme::primary_button(
-                                            ui,
-                                            &format!(
-                                                "Limpar ({}) Arquivos e Avançar  ->",
-                                                sel_files.len()
-                                            ),
-                                        )
-                                        .on_hover_text("Remove os arquivos/pastas marcados e avança para a revisão do Registro.")
-                                        .clicked()
-                                        {
-                                            trigger_clean_files = Some(sel_files);
-                                        }
-                                        if theme::secondary_button(ui, "Pular Arquivos  ->")
-                                            .on_hover_text("Ignora a limpeza de arquivos e avança direto para o Registro.")
-                                            .clicked()
-                                        {
-                                            skip_files = true;
-                                        }
-                                    }
-                                });
-                            });
-                        });
                     }
                     UninstallStage::ReviewJunkRegistry => {
                         if modal.files_deleted_count > 0 || !modal.files_failed.is_empty() {
@@ -1130,30 +1994,28 @@ impl D4leteApp {
                                     Color32::from_rgba_unmultiplied(52, 211, 153, 65),
                                 ))
                                 .corner_radius(CornerRadius::same(7))
-                                .inner_margin(Margin::symmetric(10, 5))
+                                .inner_margin(Margin::symmetric(10, 4))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Etapa 1 concluída: {} arquivo(s)/pasta(s) removido(s){}",
-                                                modal.files_deleted_count,
-                                                if modal.files_failed.is_empty() {
-                                                    String::new()
-                                                } else {
-                                                    format!(" ({} falha(s))", modal.files_failed.len())
-                                                }
-                                            ))
-                                            .size(11.5)
-                                            .strong()
-                                            .color(theme::ACCENT_EMERALD),
-                                        );
-                                    });
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Etapa 1 concluída: {} arquivo(s)/pasta(s) removido(s){}",
+                                            modal.files_deleted_count,
+                                            if modal.files_failed.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" ({} falha(s))", modal.files_failed.len())
+                                            }
+                                        ))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(theme::ACCENT_EMERALD),
+                                    );
                                 });
-                            ui.add_space(6.0);
+                            ui.add_space(5.0);
                         }
 
-                        export_junk_req = Self::render_junk_step_list(
+                        registry_action = render_junk_step_list(
                             ui,
                             modal,
                             true,
@@ -1162,58 +2024,8 @@ impl D4leteApp {
                             ctx,
                             &mut pending_toast,
                         );
-
-                        let sel_reg: Vec<String> = modal
-                            .junk
-                            .iter()
-                            .filter(|j| j.kind == "registry" && modal.selected_junk.contains(&j.id))
-                            .map(|j| j.id.clone())
-                            .collect();
-
-                        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                            ui.horizontal(|ui| {
-                                theme::labeled_checkbox_tip(
-                                    ui,
-                                    &mut modal.backup_registry,
-                                    "Backup (.reg) antes de apagar",
-                                    "Salva uma cópia .reg das chaves selecionadas antes de excluí-las.",
-                                );
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if sel_reg.is_empty() {
-                                        if theme::primary_button(ui, "Concluir")
-                                            .on_hover_text("Finaliza o processo sem alterar o Registro.")
-                                            .clicked()
-                                        {
-                                            skip_registry = true;
-                                        }
-                                    } else {
-                                        if theme::primary_button(
-                                            ui,
-                                            &format!("Limpar ({}) Registro e Concluir", sel_reg.len()),
-                                        )
-                                        .on_hover_text("Remove as chaves/valores de Registro selecionados e finaliza a limpeza.")
-                                        .clicked()
-                                        {
-                                            trigger_clean_registry = Some(sel_reg);
-                                        }
-                                        if theme::secondary_button(ui, "Pular Registro")
-                                            .on_hover_text("Conclui sem apagar entradas do Registro.")
-                                            .clicked()
-                                        {
-                                            skip_registry = true;
-                                        }
-                                    }
-                                    if theme::secondary_button(ui, "<-  Voltar")
-                                        .on_hover_text("Retorna para a etapa 1 (Arquivos e Pastas).")
-                                        .clicked()
-                                    {
-                                        back_to_files = true;
-                                    }
-                                });
-                            });
-                        });
                     }
+
                     UninstallStage::Done => {
                         ui.add_space(8.0);
                         Frame::NONE
@@ -1259,6 +2071,40 @@ impl D4leteApp {
                                                 .color(theme::ACCENT_RED),
                                             );
                                         }
+                                    }
+
+                                    if modal.simulate {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(
+                                                "Modo Simulação: nada foi removido de verdade.",
+                                            )
+                                            .strong()
+                                            .color(theme::ACCENT_AMBER),
+                                        );
+                                    }
+
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Modo de limpeza utilizado: {}.",
+                                            modal.clean_mode.label()
+                                        ))
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                    );
+
+                                    let remaining = modal.junk.len();
+                                    if remaining > 0 {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} sobra(s) permaneceram no sistema (não selecionadas ou ocultas pelo modo).",
+                                                remaining
+                                            ))
+                                            .size(11.5)
+                                            .color(theme::ACCENT_AMBER),
+                                        );
                                     }
 
                                     if modal.files_deleted_count > 0 || modal.registry_deleted_count > 0 {
@@ -1326,7 +2172,10 @@ impl D4leteApp {
         if let Some((msg, is_err)) = pending_toast {
             self.show_toast(msg, is_err);
         }
-        if let Some(ids) = export_junk_req {
+        if let Some(ids) = files_action.export_ids.take() {
+            self.export_junk_items(ids);
+        }
+        if let Some(ids) = registry_action.export_ids.take() {
             self.export_junk_items(ids);
         }
         if let Some(bp) = open_backup_dir {
@@ -1362,42 +2211,45 @@ impl D4leteApp {
         if trigger_start {
             self.start_uninstall_job();
         }
-        if let Some(ids) = trigger_clean_files {
+        if let Some(ids) = files_action.delete_ids.take() {
             let permanent = if let Some(ref mut m) = self.modal {
                 m.stage = UninstallStage::CleaningJunkFiles;
+                m.advance_after_files_delete = files_action.finish;
                 !m.send_to_recycle_bin
             } else {
                 false
             };
             self.start_junk_delete(ids, permanent, false);
-        }
-        if skip_files {
+        } else if files_action.finish {
             if let Some(ref mut m) = self.modal {
                 m.junk_search.clear();
                 let has_reg = m.junk.iter().any(|j| j.kind == "registry");
                 if has_reg {
+                    let mode = m.clean_mode;
+                    D4leteApp::apply_mode_to_step(m, mode, true);
                     m.stage = UninstallStage::ReviewJunkRegistry;
                 } else {
                     m.stage = UninstallStage::Done;
                 }
             }
         }
-        if back_to_files {
+        if registry_action.back {
             if let Some(ref mut m) = self.modal {
                 m.junk_search.clear();
+                let mode = m.clean_mode;
+                D4leteApp::apply_mode_to_step(m, mode, false);
                 m.stage = UninstallStage::ReviewJunkFiles;
             }
-        }
-        if let Some(ids) = trigger_clean_registry {
+        } else if let Some(ids) = registry_action.delete_ids.take() {
             let backup = if let Some(ref mut m) = self.modal {
                 m.stage = UninstallStage::CleaningJunkRegistry;
+                m.finish_after_registry_delete = registry_action.finish;
                 m.backup_registry
             } else {
                 true
             };
             self.start_junk_delete(ids, true, backup);
-        }
-        if skip_registry {
+        } else if registry_action.finish {
             if let Some(ref mut m) = self.modal {
                 m.stage = UninstallStage::Done;
             }

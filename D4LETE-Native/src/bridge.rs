@@ -133,6 +133,8 @@ pub struct JunkItem {
     #[serde(default)]
     pub size_bytes: i64,
     #[serde(default)]
+    pub modified: String,
+    #[serde(default)]
     pub app_name: String,
     #[serde(default)]
     pub details: String,

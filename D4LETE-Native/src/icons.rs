@@ -210,6 +210,29 @@ pub fn draw_folder(p: &Painter, rect: Rect, color: Color32) {
     p.add(egui::Shape::closed_line(pts, stroke));
 }
 
+pub fn draw_file(p: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.27;
+    let h = rect.height() * 0.36;
+    let left = c.x - w;
+    let right = c.x + w;
+    let top = c.y - h;
+    let bottom = c.y + h;
+    let fold = w * 0.5;
+    let stroke = Stroke::new(1.25_f32, color);
+
+    let pts = vec![
+        pos2(left, top),
+        pos2(right - fold, top),
+        pos2(right, top + fold),
+        pos2(right, bottom),
+        pos2(left, bottom),
+    ];
+    p.add(egui::Shape::closed_line(pts, stroke));
+    p.line_segment([pos2(right - fold, top), pos2(right - fold, top + fold)], stroke);
+    p.line_segment([pos2(right - fold, top + fold), pos2(right, top + fold)], stroke);
+}
+
 pub fn draw_search(p: &Painter, rect: Rect, color: Color32) {
     let c = rect.center() - vec2(1.2, 1.2);
     let r = rect.width().min(rect.height()) * 0.28;

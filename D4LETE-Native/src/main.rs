@@ -42,7 +42,7 @@ pub(crate) struct AppConfig {
     pub intelligent_sort_by_default: bool,
     pub auto_kill_processes: bool,
     pub retry_failed_quiet: bool,
-    pub hide_low_confidence_junk: bool,
+    pub default_clean_mode: JunkCleanMode,
     pub scan_win_features: bool,
     pub scan_win_updates: bool,
     pub show_hidden_startup: bool,
@@ -60,7 +60,7 @@ impl Default for AppConfig {
             intelligent_sort_by_default: true,
             auto_kill_processes: true,
             retry_failed_quiet: true,
-            hide_low_confidence_junk: false,
+            default_clean_mode: JunkCleanMode::Moderado,
             scan_win_features: false,
             scan_win_updates: false,
             show_hidden_startup: false, // Por padrão: apenas itens do Gerenciador de Tarefas
@@ -70,26 +70,119 @@ impl Default for AppConfig {
 
 impl AppConfig {
     fn config_path() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata)
+                .join("D4LETE")
+                .join("d4lete_config.json");
+        }
         std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("d4lete_config.json")))
             .unwrap_or_else(|| PathBuf::from("d4lete_config.json"))
     }
 
+    fn legacy_config_path() -> Option<PathBuf> {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("d4lete_config.json")))
+    }
+
     fn load() -> Self {
         let path = Self::config_path();
-        std::fs::read_to_string(path)
+        let text = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .or_else(|| Self::legacy_config_path().and_then(|p| std::fs::read_to_string(p).ok()));
+        text.and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
 
     pub(crate) fn save(&self) {
         let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
         }
     }
+}
+
+fn format_file_modified(path: &str) -> String {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let Ok(modified) = meta.modified() else {
+        return String::new();
+    };
+    let dt: chrono::DateTime<chrono::Local> = modified.into();
+    dt.format("%d/%m/%Y %H:%M").to_string()
+}
+
+fn failed_junk_ids(response: &DeleteJunkResponse) -> HashSet<String> {
+    response
+        .failed
+        .iter()
+        .filter_map(|value| value.get("id").and_then(|id| id.as_str()))
+        .map(|id| id.to_string())
+        .collect()
+}
+
+/// True when `child` is strictly inside `parent` (case-insensitive, Windows paths).
+fn path_is_child_of(child: &str, parent: &str) -> bool {
+    let child = child
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+    let parent = parent
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+    if parent.is_empty() || child.len() <= parent.len() || !child.starts_with(&parent) {
+        return false;
+    }
+    matches!(child.as_bytes()[parent.len()], b'\\' | b'/')
+}
+
+/// Splits `HKEY...\Key => ValueName` into the key path and whether it is a value.
+fn registry_key_part(name: &str) -> (&str, bool) {
+    match name.rsplit_once(" => ") {
+        Some((key, _value)) => (key, true),
+        None => (name, false),
+    }
+}
+
+/// Drops the deleted items and anything that lived inside them (subfolders, subkeys).
+fn remove_deleted_junk(modal: &mut UninstallModalState, deleted_ids: &[String]) {
+    let deleted: Vec<(String, String)> = modal
+        .junk
+        .iter()
+        .filter(|j| deleted_ids.iter().any(|id| id == &j.id))
+        .map(|j| (j.sub_kind.clone(), j.name.clone()))
+        .collect();
+
+    modal.junk.retain(|j| {
+        if deleted_ids.iter().any(|id| id == &j.id) {
+            return false;
+        }
+        for (sub_kind, name) in &deleted {
+            match sub_kind.as_str() {
+                "folder" if j.kind != "registry" => {
+                    if path_is_child_of(&j.name, name) {
+                        return false;
+                    }
+                }
+                "reg_key" if j.kind == "registry" => {
+                    let (junk_key, _) = registry_key_part(&j.name);
+                    let (deleted_key, _) = registry_key_part(name);
+                    if junk_key.eq_ignore_ascii_case(deleted_key)
+                        || path_is_child_of(junk_key, deleted_key)
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    });
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -147,27 +240,70 @@ pub(crate) enum UninstallStage {
     Done,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum JunkCleanMode {
-    Leve,
+    Seguro,
     Moderado,
-    Agressivo,
+    Avancado,
 }
 
 impl JunkCleanMode {
+    /// Confidence levels that the selected mode exposes and pre-selects.
     pub fn matches(self, item: &JunkItem) -> bool {
         match self {
-            JunkCleanMode::Leve => {
-                item.recommended || matches!(item.confidence.as_str(), "VeryGood" | "Good")
+            JunkCleanMode::Seguro => matches!(item.confidence.as_str(), "VeryGood" | "Good"),
+            JunkCleanMode::Moderado => matches!(
+                item.confidence.as_str(),
+                "VeryGood" | "Good" | "Questionable"
+            ),
+            JunkCleanMode::Avancado => true,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            JunkCleanMode::Seguro => "Seguro",
+            JunkCleanMode::Moderado => "Moderado",
+            JunkCleanMode::Avancado => "Avançado",
+        }
+    }
+
+    pub fn short_desc(self) -> &'static str {
+        match self {
+            JunkCleanMode::Seguro => "Só sobras de confiança alta",
+            JunkCleanMode::Moderado => "Inclui itens para revisar",
+            JunkCleanMode::Avancado => "Inclui tudo, inclusive baixa confiança",
+        }
+    }
+
+    pub fn long_desc(self) -> &'static str {
+        match self {
+            JunkCleanMode::Seguro => {
+                "Mostra apenas resíduos com confiança alta (muito seguros). Ideal para limpeza rápida sem revisar."
             }
             JunkCleanMode::Moderado => {
-                item.recommended
-                    || matches!(
-                        item.confidence.as_str(),
-                        "VeryGood" | "Good" | "Questionable"
-                    )
+                "Mostra resíduos seguros e itens que merecem revisão. Equilíbrio recomendado entre limpeza e segurança."
             }
-            JunkCleanMode::Agressivo => true,
+            JunkCleanMode::Avancado => {
+                "Mostra TUDO o que foi encontrado, incluindo itens de baixa confiança que podem ser compartilhados com outros aplicativos. Revise antes de excluir."
+            }
+        }
+    }
+
+    pub fn accent(self) -> Color32 {
+        match self {
+            JunkCleanMode::Seguro => theme::ACCENT_EMERALD,
+            JunkCleanMode::Moderado => theme::ACCENT_AMBER,
+            JunkCleanMode::Avancado => theme::ACCENT_RED,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            JunkCleanMode::Seguro => JunkCleanMode::Moderado,
+            JunkCleanMode::Moderado => JunkCleanMode::Avancado,
+            JunkCleanMode::Avancado => JunkCleanMode::Avancado,
         }
     }
 }
@@ -193,9 +329,13 @@ pub(crate) struct UninstallModalState {
     pub result: Option<UninstallBatchResponse>,
     pub junk: Vec<JunkItem>,
     pub selected_junk: HashSet<String>,
-    pub clean_mode: Option<JunkCleanMode>,
+    pub clean_mode: JunkCleanMode,
     pub junk_search: String,
-    pub hide_low_confidence: bool,
+    pub reg_focused_path: String,
+    pub reg_collapsed: HashSet<String>,
+    pub advance_after_files_delete: bool,
+    pub finish_after_registry_delete: bool,
+    pub pending_delete_ids: Vec<String>,
     pub files_deleted_count: i32,
     pub files_failed: Vec<serde_json::Value>,
     pub registry_deleted_count: i32,
@@ -505,9 +645,13 @@ impl D4leteApp {
             result: None,
             junk: Vec::new(),
             selected_junk: HashSet::new(),
-            clean_mode: Some(JunkCleanMode::Leve),
+            clean_mode: self.config.default_clean_mode,
             junk_search: String::new(),
-            hide_low_confidence: self.config.hide_low_confidence_junk,
+            reg_focused_path: String::new(),
+            reg_collapsed: HashSet::new(),
+            advance_after_files_delete: false,
+            finish_after_registry_delete: false,
+            pending_delete_ids: Vec::new(),
             files_deleted_count: 0,
             files_failed: Vec::new(),
             registry_deleted_count: 0,
@@ -539,9 +683,13 @@ impl D4leteApp {
             result: None,
             junk: Vec::new(),
             selected_junk: HashSet::new(),
-            clean_mode: Some(JunkCleanMode::Leve),
+            clean_mode: self.config.default_clean_mode,
             junk_search: String::new(),
-            hide_low_confidence: self.config.hide_low_confidence_junk,
+            reg_focused_path: String::new(),
+            reg_collapsed: HashSet::new(),
+            advance_after_files_delete: false,
+            finish_after_registry_delete: false,
+            pending_delete_ids: Vec::new(),
             files_deleted_count: 0,
             files_failed: Vec::new(),
             registry_deleted_count: 0,
@@ -624,6 +772,14 @@ impl D4leteApp {
             .as_ref()
             .map(|m| m.backup_registry)
             .unwrap_or(self.config.backup_registry_by_default);
+
+        if let Some(ref mut modal) = self.modal {
+            modal.pending_delete_ids = ids.clone();
+            modal.error = None;
+            if !is_registry {
+                modal.files_failed.clear();
+            }
+        }
 
         std::thread::spawn(move || {
             let res = bridge
@@ -824,7 +980,9 @@ impl D4leteApp {
                     if let Some(ref mut modal) = self.modal {
                         match res {
                             Ok(batch) => {
-                                let should_scan = modal.clean_junk && !batch.succeeded_ids.is_empty();
+                                let should_scan = modal.clean_junk
+                                    && !modal.simulate
+                                    && !batch.succeeded_ids.is_empty();
                                 if should_scan {
                                     scan_ids = Some(batch.succeeded_ids.clone());
                                     modal.stage = UninstallStage::ScanningJunk;
@@ -847,11 +1005,15 @@ impl D4leteApp {
                     self.progress = None;
                     if let Some(ref mut modal) = self.modal {
                         match res {
-                            Ok(items) => {
-                                let mode = modal.clean_mode.unwrap_or(JunkCleanMode::Leve);
-                                if mode == JunkCleanMode::Agressivo {
-                                    modal.hide_low_confidence = false;
+                            Ok(mut items) => {
+                                // Cache file dates once so the table can be sorted/shown without
+                                // touching the disk on every frame.
+                                for item in items.iter_mut() {
+                                    if item.kind == "file" || item.kind == "folder" {
+                                        item.modified = format_file_modified(&item.name);
+                                    }
                                 }
+                                let mode = modal.clean_mode;
                                 modal.selected_junk = items
                                     .iter()
                                     .filter(|j| mode.matches(j))
@@ -878,34 +1040,82 @@ impl D4leteApp {
                 }
                 BgResult::JunkFilesDeleted(res) => {
                     if let Some(ref mut modal) = self.modal {
+                        let advance = modal.advance_after_files_delete;
+                        modal.advance_after_files_delete = false;
+                        let pending = std::mem::take(&mut modal.pending_delete_ids);
+                        let mut failed_ids: HashSet<String> = HashSet::new();
                         match res {
                             Ok(del) => {
                                 modal.files_deleted_count += del.deleted;
-                                modal.files_failed.extend(del.failed);
-                            }
-                            Err(e) => modal.error = Some(e),
-                        }
-                        modal.junk_search.clear();
-                        let has_reg = modal.junk.iter().any(|j| j.kind == "registry");
-                        modal.stage = if has_reg {
-                            UninstallStage::ReviewJunkRegistry
-                        } else {
-                            UninstallStage::Done
-                        };
-                    }
-                }
-                BgResult::JunkRegistryDeleted(res) => {
-                    if let Some(ref mut modal) = self.modal {
-                        match res {
-                            Ok(del) => {
-                                modal.registry_deleted_count += del.deleted;
-                                if del.backup_path.is_some() {
-                                    modal.backup_path = del.backup_path;
+                                modal.files_failed.extend(del.failed.clone());
+                                failed_ids = failed_junk_ids(&del);
+                                let succeeded: Vec<String> = pending
+                                    .iter()
+                                    .filter(|id| !failed_ids.contains(*id))
+                                    .cloned()
+                                    .collect();
+                                remove_deleted_junk(modal, &succeeded);
+                                if !failed_ids.is_empty() {
+                                    modal.error = Some(format!(
+                                        "{} arquivo(s)/pasta(s) não puderam ser removidos. Eles continuam na lista.",
+                                        failed_ids.len()
+                                    ));
                                 }
                             }
                             Err(e) => modal.error = Some(e),
                         }
-                        modal.stage = UninstallStage::Done;
+                        let live: HashSet<String> =
+                            modal.junk.iter().map(|j| j.id.clone()).collect();
+                        modal.selected_junk.retain(|id| live.contains(id));
+                        if advance && failed_ids.is_empty() {
+                            modal.junk_search.clear();
+                            let has_reg = modal.junk.iter().any(|j| j.kind == "registry");
+                            modal.stage = if has_reg {
+                                UninstallStage::ReviewJunkRegistry
+                            } else {
+                                UninstallStage::Done
+                            };
+                        } else {
+                            modal.stage = UninstallStage::ReviewJunkFiles;
+                        }
+                    }
+                }
+                BgResult::JunkRegistryDeleted(res) => {
+                    if let Some(ref mut modal) = self.modal {
+                        let finish = modal.finish_after_registry_delete;
+                        modal.finish_after_registry_delete = false;
+                        let pending = std::mem::take(&mut modal.pending_delete_ids);
+                        let mut failed_ids: HashSet<String> = HashSet::new();
+                        match res {
+                            Ok(del) => {
+                                modal.registry_deleted_count += del.deleted;
+                                if del.backup_path.is_some() {
+                                    modal.backup_path = del.backup_path.clone();
+                                }
+                                failed_ids = failed_junk_ids(&del);
+                                let succeeded: Vec<String> = pending
+                                    .iter()
+                                    .filter(|id| !failed_ids.contains(*id))
+                                    .cloned()
+                                    .collect();
+                                remove_deleted_junk(modal, &succeeded);
+                                if !failed_ids.is_empty() {
+                                    modal.error = Some(format!(
+                                        "{} chave(s)/valor(es) não puderam ser removidos. Eles continuam na lista.",
+                                        failed_ids.len()
+                                    ));
+                                }
+                            }
+                            Err(e) => modal.error = Some(e),
+                        }
+                        let live: HashSet<String> =
+                            modal.junk.iter().map(|j| j.id.clone()).collect();
+                        modal.selected_junk.retain(|id| live.contains(id));
+                        if finish && failed_ids.is_empty() {
+                            modal.stage = UninstallStage::Done;
+                        } else {
+                            modal.stage = UninstallStage::ReviewJunkRegistry;
+                        }
                     }
                 }
                 BgResult::RegEntryDeleted(id, res) => {
@@ -1696,7 +1906,7 @@ impl D4leteApp {
                                         .color(Color32::WHITE),
                                 );
                                 ui.label(
-                                    RichText::new("v2.0")
+                                    RichText::new("v2.1")
                                         .font(FontId::monospace(10.0))
                                         .color(theme::TEXT_MUTED),
                                 );
@@ -3332,14 +3542,44 @@ impl D4leteApp {
                                     ui.separator();
                                     ui.add_space(10.0);
 
-                                    Self::settings_toggle_row(
-                                        ui,
-                                        desc_w,
-                                        "Ocultar resíduos de baixa confiança por padrão",
-                                        "Filtra itens marcados como arriscados na revisão de sobras.",
-                                        &mut self.config.hide_low_confidence_junk,
-                                        &mut changed,
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width(desc_w);
+                                            ui.label(
+                                                RichText::new("Modo de limpeza padrão")
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            );
+                                            ui.label(
+                                                RichText::new(
+                                                    "Define quais sobras aparecem e vêm marcadas após a desinstalação.",
+                                                )
+                                                .size(11.5)
+                                                .color(theme::TEXT_MUTED),
+                                            );
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            for mode in [
+                                                JunkCleanMode::Avancado,
+                                                JunkCleanMode::Moderado,
+                                                JunkCleanMode::Seguro,
+                                            ] {
+                                                if theme::labeled_radio(
+                                                    ui,
+                                                    self.config.default_clean_mode == mode,
+                                                    mode.accent(),
+                                                    mode.label(),
+                                                )
+                                                .on_hover_text(mode.long_desc())
+                                                .clicked()
+                                                {
+                                                    self.config.default_clean_mode = mode;
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    });
                                 });
                             });
 
@@ -3488,6 +3728,7 @@ impl D4leteApp {
                     confidence_raw: 8,
                     confidence_reasons: vec!["+4: Conexão explícita".into(), "+4: Nome corresponde".into()],
                     size_bytes: 145_200_000,
+                    modified: "04/12/2026 18:42".into(),
                     app_name: "Exemplo App".into(),
                     details: String::new(),
                     recommended: true,
@@ -3502,6 +3743,7 @@ impl D4leteApp {
                     confidence_raw: 4,
                     confidence_reasons: vec!["+4: Criador correspondente".into()],
                     size_bytes: 28_400,
+                    modified: "08/12/2026 11:07".into(),
                     app_name: "Exemplo App".into(),
                     details: String::new(),
                     recommended: true,
@@ -3516,6 +3758,7 @@ impl D4leteApp {
                     confidence_raw: 1,
                     confidence_reasons: vec!["+1: Pasta compartilhada".into()],
                     size_bytes: 4_120_000,
+                    modified: "24/11/2026 09:31".into(),
                     app_name: "Exemplo App".into(),
                     details: String::new(),
                     recommended: false,
@@ -3530,9 +3773,25 @@ impl D4leteApp {
                     confidence_raw: -3,
                     confidence_reasons: vec!["-3: Pasta pessoal compartilhada".into()],
                     size_bytes: 1_240_000,
+                    modified: "02/10/2026 21:18".into(),
                     app_name: "Exemplo App".into(),
                     details: String::new(),
                     recommended: false,
+                },
+                JunkItem {
+                    id: "f5".into(),
+                    name: r"C:\Users\Daniel\AppData\Local\ExampleApplication\Crashpad\reports".into(),
+                    category: "AppData Local".into(),
+                    kind: "folder".into(),
+                    sub_kind: "folder".into(),
+                    confidence: "Good".into(),
+                    confidence_raw: 3,
+                    confidence_reasons: vec!["+3: Pasta de dados do produto".into()],
+                    size_bytes: 18_940_000,
+                    modified: "10/12/2026 15:55".into(),
+                    app_name: "Exemplo App".into(),
+                    details: String::new(),
+                    recommended: true,
                 },
                 JunkItem {
                     id: "r1".into(),
@@ -3544,6 +3803,7 @@ impl D4leteApp {
                     confidence_raw: 12,
                     confidence_reasons: vec!["+12: Chave do desinstalador".into()],
                     size_bytes: 0,
+                    modified: String::new(),
                     app_name: "Exemplo App".into(),
                     details: String::new(),
                     recommended: true,
@@ -3558,15 +3818,108 @@ impl D4leteApp {
                     confidence_raw: 5,
                     confidence_reasons: vec!["+5: Produto correspondente".into()],
                     size_bytes: 0,
+                    modified: String::new(),
                     app_name: "Exemplo App".into(),
                     details: String::new(),
                     recommended: true,
                 },
+                JunkItem {
+                    id: "r3".into(),
+                    name: r"HKEY_CURRENT_USER\Software\ExampleApplication\Settings".into(),
+                    category: "Software (HKCU)".into(),
+                    kind: "registry".into(),
+                    sub_kind: "reg_key".into(),
+                    confidence: "VeryGood".into(),
+                    confidence_raw: 9,
+                    confidence_reasons: vec!["+9: Chave do produto".into()],
+                    size_bytes: 0,
+                    modified: String::new(),
+                    app_name: "Exemplo App".into(),
+                    details: String::new(),
+                    recommended: true,
+                },
+                JunkItem {
+                    id: "r4".into(),
+                    name: r"HKEY_CURRENT_USER\Software\ExampleApplication\Settings => Theme".into(),
+                    category: "Software (HKCU)".into(),
+                    kind: "registry".into(),
+                    sub_kind: "reg_value".into(),
+                    confidence: "Questionable".into(),
+                    confidence_raw: 2,
+                    confidence_reasons: vec!["+2: Valor de configuração".into()],
+                    size_bytes: 0,
+                    modified: String::new(),
+                    app_name: "Exemplo App".into(),
+                    details: String::new(),
+                    recommended: false,
+                },
+                JunkItem {
+                    id: "r5".into(),
+                    name: r"HKEY_LOCAL_MACHINE\SOFTWARE\ExampleApplication".into(),
+                    category: "Software (HKLM)".into(),
+                    kind: "registry".into(),
+                    sub_kind: "reg_key".into(),
+                    confidence: "Good".into(),
+                    confidence_raw: 6,
+                    confidence_reasons: vec!["+6: Fabricante corresponde".into()],
+                    size_bytes: 0,
+                    modified: String::new(),
+                    app_name: "Exemplo App".into(),
+                    details: String::new(),
+                    recommended: true,
+                },
+                JunkItem {
+                    id: "r6".into(),
+                    name: r"HKEY_LOCAL_MACHINE\SOFTWARE\ExampleApplication => InstallPath".into(),
+                    category: "Software (HKLM)".into(),
+                    kind: "registry".into(),
+                    sub_kind: "reg_value".into(),
+                    confidence: "Bad".into(),
+                    confidence_raw: -2,
+                    confidence_reasons: vec!["-2: Valor compartilhado".into()],
+                    size_bytes: 0,
+                    modified: String::new(),
+                    app_name: "Exemplo App".into(),
+                    details: String::new(),
+                    recommended: false,
+                },
+                JunkItem {
+                    id: "r7".into(),
+                    name: r"HKEY_CURRENT_USER\Software\ExampleApplication\Cache".into(),
+                    category: "Software (HKCU)".into(),
+                    kind: "registry".into(),
+                    sub_kind: "reg_key".into(),
+                    confidence: "VeryGood".into(),
+                    confidence_raw: 8,
+                    confidence_reasons: vec!["+8: Pasta de cache do produto".into()],
+                    size_bytes: 0,
+                    modified: String::new(),
+                    app_name: "Exemplo App".into(),
+                    details: String::new(),
+                    recommended: true,
+                },
+                JunkItem {
+                    id: "r8".into(),
+                    name: r"HKEY_CURRENT_USER\Software\ExampleApplication\Cache => Version".into(),
+                    category: "Software (HKCU)".into(),
+                    kind: "registry".into(),
+                    sub_kind: "reg_value".into(),
+                    confidence: "Unknown".into(),
+                    confidence_raw: 0,
+                    confidence_reasons: Vec::new(),
+                    size_bytes: 0,
+                    modified: String::new(),
+                    app_name: "Exemplo App".into(),
+                    details: String::new(),
+                    recommended: false,
+                },
             ];
-            m.selected_junk = ["f1", "f2", "r1", "r2"]
+            m.selected_junk = ["f1", "f2", "f5", "r1", "r2", "r3", "r5", "r7"]
                 .into_iter()
                 .map(|s| s.to_string())
                 .collect();
+            m.reg_focused_path =
+                r"HKEY_CURRENT_USER\Software\ExampleApplication\Settings".into();
         }
     }
 

@@ -2,12 +2,25 @@
 
 Desinstalador nativo e utilitário de limpeza para Windows (64-bit `x64`), com interface minimalista em **Obsidian Black & Silver**, construído em **Rust (`eframe`/`egui`)** + motor auxiliar **.NET 8 (`BcuBridge`)**.
 
+## Novidades da v2.1.0
+
+- **Remoção reformulada em 2 etapas**: primeiro as sobras de **arquivos e pastas**, depois as sobras do **Registro**, como no Revo Uninstaller.
+- **Tabela de arquivos** com caminho, tamanho, data de modificação e nível de confiança.
+- **Árvore do Registro** expansível, com checkbox tri-state por chave, caminho completo e contagem de chaves/valores.
+- **Modos Seguro, Moderado e Avançado** agora controlam de verdade o que é exibido e pré-selecionado, com aviso de itens ocultos e opção de aprofundar.
+- **Padrão configurável** em Configurações e proteção contra exclusões duplicadas de filhos ao apagar uma pasta ou chave pai.
+- Itens que falham ao ser removidos permanecem na lista para nova tentativa.
+
 ## Recursos principais
 
 - **Desinstalador Completo**:
   - Lista aplicativos tradicionais, Microsoft Store e jogos (Steam / Epic / Xbox), além de entradas órfãs.
   - Desinstalação em fila com **ordenação inteligente**, **modo silencioso** (quando suportado), fallback automático para modo normal, encerramento automático de processos ativos e backup opcional do Registro (`.reg`).
-  - **Limpeza em 2 etapas** após desinstalar: primeiro **Arquivos e Pastas**, depois **Chaves e Valores do Registro**, com seletor de nível (**Leve**, **Moderado**, **Agressivo**).
+- **Limpeza em 2 etapas (estilo Revo Uninstaller)**:
+  - Primeiro uma **tabela de arquivos e pastas** com caminho, tamanho, data e confiança.
+  - Depois uma **árvore do Registro** com chaves e valores, caminho completo e contagem de chaves/valores.
+  - Seletor de profundidade **Seguro**, **Moderado** e **Avançado**: o modo filtra o que aparece e já vem marcado, mostrando quantos itens ficaram ocultos.
+  - Exclusão em lote com envio para a Lixeira, backup `.reg` opcional e remoção automática de itens filhos já cobertos por uma pasta ou chave pai.
 - **Gerenciador de Inicialização**:
   - Paridade com o Gerenciador de Tarefas do Windows por padrão (com opção de exibir Tarefas Agendadas e Serviços), ativação/desativação por checkbox, execução, encerramento de processo e remoção.
 - **Limpar Windows**:
@@ -21,8 +34,8 @@ Desinstalador nativo e utilitário de limpeza para Windows (64-bit `x64`), com i
 
 Acesse a aba **[Releases](../../releases)** para baixar:
 
-- **`D4LETE-v2.0.0-win-x64-Setup.exe`** — Instalador completo para Windows (Menu Iniciar, opção de atalho na Área de Trabalho e desinstalador no Painel de Controle).
-- **`D4LETE-v2.0.0-win-x64-Portable.zip`** — Versão portátil (extraia e execute `D4LETE.exe`, sem instalação).
+- **`D4LETE-v2.1.0-win-x64-Setup.exe`** — Instalador completo para Windows (Menu Iniciar, opção de atalho na Área de Trabalho e desinstalador no Painel de Controle).
+- **`D4LETE-v2.1.0-win-x64-Portable.zip`** — Versão portátil (extraia e execute `D4LETE.exe`, sem instalação).
 
 > Ambos os pacotes já incluem as dependências necessárias (self-contained `win-x64`).
 
