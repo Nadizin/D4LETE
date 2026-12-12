@@ -257,6 +257,7 @@ struct JunkStepAction {
     delete_ids: Option<Vec<String>>,
     finish: bool,
     back: bool,
+    elevate: bool,
     export_ids: Option<Vec<String>>,
 }
 
@@ -1267,6 +1268,40 @@ impl D4leteApp {
         let mut action = JunkStepAction::default();
         let mut export_clicked = false;
 
+        if !modal.elevated {
+            Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(248, 113, 113, 16))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(248, 113, 113, 70),
+                ))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(9, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Sem Administrador: chaves em HKEY_LOCAL_MACHINE não podem ser apagadas.",
+                            )
+                            .size(10.5)
+                            .color(theme::ACCENT_RED),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::danger_button(ui, "Reiniciar como Administrador")
+                                .on_hover_text(
+                                    "Reabre o D4LETE com elevação do Windows. Você precisará refazer a limpeza.",
+                                )
+                                .clicked()
+                            {
+                                action.elevate = true;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+
         render_step_mode_row(
             ui,
             modal,
@@ -1411,7 +1446,7 @@ impl D4leteApp {
                     let label = if !effective.is_empty() {
                         format!("Excluir ({}) e Finalizar", effective.len())
                     } else {
-                        "Finalizar".to_string()
+                        "Finalizar sem apagar".to_string()
                     };
                     let response = if effective.is_empty() {
                         theme::primary_button(ui, &label)
@@ -2171,6 +2206,17 @@ impl D4leteApp {
 
         if let Some((msg, is_err)) = pending_toast {
             self.show_toast(msg, is_err);
+        }
+        if files_action.elevate || registry_action.elevate {
+            if crate::relaunch_elevated() {
+                std::process::exit(0);
+            } else {
+                self.show_toast(
+                    "Elevação cancelada. As chaves de HKEY_LOCAL_MACHINE não serão alteradas.",
+                    true,
+                );
+            }
+            return;
         }
         if let Some(ids) = files_action.export_ids.take() {
             self.export_junk_items(ids);

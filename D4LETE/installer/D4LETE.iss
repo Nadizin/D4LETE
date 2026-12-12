@@ -1,5 +1,5 @@
 #define MyAppName "D4LETE"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.1.1"
 #define MyAppPublisher "Nadizin"
 #define MyAppURL "https://github.com/Nadizin/D4LETE"
 #define MyAppExeName "D4LETE.exe"
@@ -19,6 +19,8 @@ DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
+CloseApplications=force
+RestartApplications=no
 OutputDir=..\..\dist
 OutputBaseFilename=D4LETE-v{#MyAppVersion}-win-x64-Setup
 SetupIconFile=app.ico

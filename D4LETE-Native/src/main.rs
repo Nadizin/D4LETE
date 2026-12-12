@@ -312,6 +312,7 @@ pub(crate) struct UninstallModalState {
     pub apps: Vec<AppEntry>,
     pub stage: UninstallStage,
     pub is_junk_only: bool,
+    pub elevated: bool,
     pub title_override: String,
     pub silent: bool,
     pub clean_junk: bool,
@@ -628,6 +629,7 @@ impl D4leteApp {
             apps,
             stage: UninstallStage::Confirm,
             is_junk_only: false,
+            elevated: self.is_elevated,
             title_override: String::new(),
             silent,
             clean_junk: true,
@@ -666,6 +668,7 @@ impl D4leteApp {
             apps: Vec::new(),
             stage: UninstallStage::ScanningJunk,
             is_junk_only: true,
+            elevated: self.is_elevated,
             title_override: title.to_string(),
             silent: false,
             clean_junk: true,
@@ -1081,6 +1084,7 @@ impl D4leteApp {
                     }
                 }
                 BgResult::JunkRegistryDeleted(res) => {
+                    let elevated = self.is_elevated;
                     if let Some(ref mut modal) = self.modal {
                         let finish = modal.finish_after_registry_delete;
                         modal.finish_after_registry_delete = false;
@@ -1100,10 +1104,14 @@ impl D4leteApp {
                                     .collect();
                                 remove_deleted_junk(modal, &succeeded);
                                 if !failed_ids.is_empty() {
-                                    modal.error = Some(format!(
-                                        "{} chave(s)/valor(es) não puderam ser removidos. Eles continuam na lista.",
-                                        failed_ids.len()
-                                    ));
+                                    modal.error = Some(if elevated {
+                                        format!(
+                                            "{} chave(s)/valor(es) não puderam ser removidos. Eles continuam na lista.",
+                                            failed_ids.len()
+                                        )
+                                    } else {
+                                        "Sem permissão de Administrador para alterar o Registro. Abra o D4LETE como Administrador e tente novamente.".to_string()
+                                    });
                                 }
                             }
                             Err(e) => modal.error = Some(e),
@@ -4232,6 +4240,55 @@ impl eframe::App for D4leteApp {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn relaunch_elevated() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| arg != "--no-elevate")
+        .collect();
+    let params = args
+        .iter()
+        .map(|arg| {
+            if arg.contains(' ') || arg.contains('"') {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params_w.as_ptr(),
+            std::ptr::null(),
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    (result as isize) > 32
+}
+
+#[cfg(not(windows))]
+pub(crate) fn relaunch_elevated() -> bool {
+    false
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let mut audit_dir: Option<PathBuf> = None;
@@ -4246,6 +4303,30 @@ fn main() -> eframe::Result {
                 let _ = std::fs::write(out_file, format!("{:#?}", info));
                 return Ok(());
             }
+        }
+    }
+
+    // Registry leftovers in HKEY_LOCAL_MACHINE can only be removed with an
+    // elevated token. Ask for elevation once, instead of silently failing later.
+    let automated = args.iter().any(|arg| arg == "--ui-audit" || arg == "--test-hunter");
+    let no_elevate = args.iter().any(|arg| arg == "--no-elevate");
+    if !automated && !no_elevate && !hunter::is_elevated() {
+        if let Some(pos) = args.iter().position(|arg| arg == "--elevation-report") {
+            if let Some(report) = args.get(pos + 1) {
+                if relaunch_elevated() {
+                    return Ok(());
+                }
+                let _ = std::fs::write(report, "false");
+                return Ok(());
+            }
+        }
+        if relaunch_elevated() {
+            return Ok(());
+        }
+    } else if let Some(pos) = args.iter().position(|arg| arg == "--elevation-report") {
+        if let Some(report) = args.get(pos + 1) {
+            let _ = std::fs::write(report, if hunter::is_elevated() { "true" } else { "false" });
+            return Ok(());
         }
     }
 

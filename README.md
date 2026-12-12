@@ -2,6 +2,12 @@
 
 Desinstalador nativo e utilitário de limpeza para Windows (64-bit `x64`), com interface minimalista em **Obsidian Black & Silver**, construído em **Rust (`eframe`/`egui`)** + motor auxiliar **.NET 8 (`BcuBridge`)**.
 
+## Correções da v2.1.1
+
+- O D4LETE agora **solicita elevação ao abrir**, para conseguir apagar chaves em `HKEY_LOCAL_MACHINE`.
+- A etapa do Registro mostra um aviso e um botão **Reiniciar como Administrador** quando o app não está elevado.
+- O botão de concluir sem itens selecionados agora diz **Finalizar sem apagar**, deixando claro que nada será removido.
+
 ## Novidades da v2.1.0
 
 - **Remoção reformulada em 2 etapas**: primeiro as sobras de **arquivos e pastas**, depois as sobras do **Registro**, como no Revo Uninstaller.
@@ -34,8 +40,8 @@ Desinstalador nativo e utilitário de limpeza para Windows (64-bit `x64`), com i
 
 Acesse a aba **[Releases](../../releases)** para baixar:
 
-- **`D4LETE-v2.1.0-win-x64-Setup.exe`** — Instalador completo para Windows (Menu Iniciar, opção de atalho na Área de Trabalho e desinstalador no Painel de Controle).
-- **`D4LETE-v2.1.0-win-x64-Portable.zip`** — Versão portátil (extraia e execute `D4LETE.exe`, sem instalação).
+- **`D4LETE-v2.1.1-win-x64-Setup.exe`** — Instalador completo para Windows (Menu Iniciar, opção de atalho na Área de Trabalho e desinstalador no Painel de Controle).
+- **`D4LETE-v2.1.1-win-x64-Portable.zip`** — Versão portátil (extraia e execute `D4LETE.exe`, sem instalação).
 
 > Ambos os pacotes já incluem as dependências necessárias (self-contained `win-x64`).
 
