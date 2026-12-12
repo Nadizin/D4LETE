@@ -118,6 +118,35 @@ fn format_file_modified(path: &str) -> String {
     dt.format("%d/%m/%Y %H:%M").to_string()
 }
 
+fn clear_readonly_path(path: &std::path::Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let mut permissions = meta.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_readonly_path(&entry.path());
+            }
+        }
+    }
+}
+
+fn kill_process_by_name(name: &str) {
+    let mut command = std::process::Command::new("taskkill");
+    command.args(["/F", "/IM", name]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let _ = command.status();
+}
+
 fn failed_junk_ids(response: &DeleteJunkResponse) -> HashSet<String> {
     response
         .failed
@@ -768,6 +797,19 @@ impl D4leteApp {
     }
 
     pub(crate) fn start_junk_delete(&mut self, ids: Vec<String>, permanent: bool, is_registry: bool) {
+        self.start_junk_delete_with(ids, permanent, is_registry, false, false);
+    }
+
+    /// Deletes junk with optional preparation for stubborn items: close Steam,
+    /// wait for its handles, and clear read-only attributes before a permanent delete.
+    pub(crate) fn start_junk_delete_with(
+        &mut self,
+        ids: Vec<String>,
+        permanent: bool,
+        is_registry: bool,
+        kill_steam: bool,
+        clear_readonly: bool,
+    ) {
         let bridge = Arc::clone(&self.bridge);
         let tx = self.bg_tx.clone();
         let backup = self
@@ -775,6 +817,21 @@ impl D4leteApp {
             .as_ref()
             .map(|m| m.backup_registry)
             .unwrap_or(self.config.backup_registry_by_default);
+        let paths: Vec<String> = if clear_readonly && !is_registry {
+            self.modal
+                .as_ref()
+                .map(|modal| {
+                    modal
+                        .junk
+                        .iter()
+                        .filter(|item| ids.iter().any(|id| id == &item.id))
+                        .map(|item| item.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         if let Some(ref mut modal) = self.modal {
             modal.pending_delete_ids = ids.clone();
@@ -785,6 +842,16 @@ impl D4leteApp {
         }
 
         std::thread::spawn(move || {
+            if kill_steam {
+                kill_process_by_name("steam.exe");
+                kill_process_by_name("steamwebhelper.exe");
+                kill_process_by_name("gameoverlayui.exe");
+                // Give Steam a moment to release file handles.
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+            }
+            for path in &paths {
+                clear_readonly_path(std::path::Path::new(path));
+            }
             let res = bridge
                 .call(
                     "delete_junk",
@@ -1046,31 +1113,57 @@ impl D4leteApp {
                         let advance = modal.advance_after_files_delete;
                         modal.advance_after_files_delete = false;
                         let pending = std::mem::take(&mut modal.pending_delete_ids);
-                        let mut failed_ids: HashSet<String> = HashSet::new();
-                        match res {
+                        let can_advance = match res {
                             Ok(del) => {
-                                modal.files_deleted_count += del.deleted;
-                                modal.files_failed.extend(del.failed.clone());
-                                failed_ids = failed_junk_ids(&del);
-                                let succeeded: Vec<String> = pending
-                                    .iter()
-                                    .filter(|id| !failed_ids.contains(*id))
+                                let all_failed = failed_junk_ids(&del);
+                                // Some deleters throw after moving the item (for example,
+                                // when the Recycle Bin moved the folder but a child was
+                                // locked). If the path is gone, treat it as removed.
+                                let mut disappeared: HashSet<String> = HashSet::new();
+                                for id in &all_failed {
+                                    if let Some(item) = modal.junk.iter().find(|j| &j.id == id) {
+                                        if item.kind != "registry"
+                                            && !std::path::Path::new(&item.name).exists()
+                                        {
+                                            disappeared.insert(id.clone());
+                                        }
+                                    }
+                                }
+                                let still_failed: HashSet<String> = all_failed
+                                    .difference(&disappeared)
                                     .cloned()
                                     .collect();
+                                let succeeded: Vec<String> = pending
+                                    .iter()
+                                    .filter(|id| !still_failed.contains(*id))
+                                    .cloned()
+                                    .collect();
+                                modal.files_deleted_count +=
+                                    del.deleted + disappeared.len() as i32;
                                 remove_deleted_junk(modal, &succeeded);
-                                if !failed_ids.is_empty() {
-                                    modal.error = Some(format!(
-                                        "{} arquivo(s)/pasta(s) não puderam ser removidos. Eles continuam na lista.",
-                                        failed_ids.len()
-                                    ));
-                                }
+                                modal.files_failed = del
+                                    .failed
+                                    .into_iter()
+                                    .filter(|value| {
+                                        let id = value
+                                            .get("id")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        !disappeared.contains(id)
+                                    })
+                                    .collect();
+                                modal.error = None;
+                                still_failed.is_empty()
                             }
-                            Err(e) => modal.error = Some(e),
-                        }
+                            Err(e) => {
+                                modal.error = Some(e);
+                                false
+                            }
+                        };
                         let live: HashSet<String> =
                             modal.junk.iter().map(|j| j.id.clone()).collect();
                         modal.selected_junk.retain(|id| live.contains(id));
-                        if advance && failed_ids.is_empty() {
+                        if advance && can_advance {
                             modal.junk_search.clear();
                             let has_reg = modal.junk.iter().any(|j| j.kind == "registry");
                             modal.stage = if has_reg {

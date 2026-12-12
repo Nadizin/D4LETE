@@ -2,6 +2,13 @@
 
 Desinstalador nativo e utilitário de limpeza para Windows (64-bit `x64`), com interface minimalista em **Obsidian Black & Silver**, construído em **Rust (`eframe`/`egui`)** + motor auxiliar **.NET 8 (`BcuBridge`)**.
 
+## Correções da v2.1.2
+
+- Pastas de jogos em outros discos ou com arquivos em uso agora mostram o **erro real** e oferecem **Excluir permanentemente**.
+- Quando o caminho contém `\steamapps\`, aparece o botão **Fechar Steam e tentar**, que encerra a Steam e repete a remoção.
+- Itens que já não existem mais no disco são removidos da lista em vez de ficarem presos como "falha".
+- A exclusão permanente limpa atributos **somente-leitura** antes de apagar.
+
 ## Correções da v2.1.1
 
 - O D4LETE agora **solicita elevação ao abrir**, para conseguir apagar chaves em `HKEY_LOCAL_MACHINE`.
@@ -40,8 +47,8 @@ Desinstalador nativo e utilitário de limpeza para Windows (64-bit `x64`), com i
 
 Acesse a aba **[Releases](../../releases)** para baixar:
 
-- **`D4LETE-v2.1.1-win-x64-Setup.exe`** — Instalador completo para Windows (Menu Iniciar, opção de atalho na Área de Trabalho e desinstalador no Painel de Controle).
-- **`D4LETE-v2.1.1-win-x64-Portable.zip`** — Versão portátil (extraia e execute `D4LETE.exe`, sem instalação).
+- **`D4LETE-v2.1.2-win-x64-Setup.exe`** — Instalador completo para Windows (Menu Iniciar, opção de atalho na Área de Trabalho e desinstalador no Painel de Controle).
+- **`D4LETE-v2.1.2-win-x64-Portable.zip`** — Versão portátil (extraia e execute `D4LETE.exe`, sem instalação).
 
 > Ambos os pacotes já incluem as dependências necessárias (self-contained `win-x64`).
 

@@ -258,6 +258,8 @@ struct JunkStepAction {
     finish: bool,
     back: bool,
     elevate: bool,
+    force_permanent: bool,
+    close_steam: bool,
     export_ids: Option<Vec<String>>,
 }
 
@@ -839,6 +841,116 @@ fn render_step_error(ui: &mut egui::Ui, modal: &mut UninstallModalState) {
     }
 }
 
+fn render_files_failure(
+    ui: &mut egui::Ui,
+    modal: &mut UninstallModalState,
+    action: &mut JunkStepAction,
+) {
+    if modal.files_failed.is_empty() {
+        return;
+    }
+
+    let count = modal.files_failed.len();
+    let first_name = modal
+        .files_failed
+        .first()
+        .and_then(|value| value.get("name"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let first_error = modal
+        .files_failed
+        .first()
+        .and_then(|value| value.get("error"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("erro desconhecido");
+    let short_name: String = if first_name.chars().count() > 82 {
+        format!("{}…", first_name.chars().take(82).collect::<String>())
+    } else {
+        first_name.to_string()
+    };
+    let steam_locked = modal.files_failed.iter().any(|value| {
+        value
+            .get("name")
+            .and_then(|name| name.as_str())
+            .map(|name| name.to_ascii_lowercase().contains("\\steamapps\\"))
+            .unwrap_or(false)
+    });
+
+    let mut dismiss = false;
+    let mut force = false;
+    let mut close_steam = false;
+
+    Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(248, 113, 113, 14))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(248, 113, 113, 70),
+        ))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} item(ns) não puderam ser removidos.",
+                        count
+                    ))
+                    .size(10.5)
+                    .strong()
+                    .color(theme::ACCENT_RED),
+                );
+                ui.label(
+                    RichText::new(format!("Ex.: {} — {}", short_name, first_error))
+                        .size(9.5)
+                        .color(theme::TEXT_SILVER),
+                )
+                .on_hover_text(format!("{}\n{}", first_name, first_error));
+                ui.label(
+                    RichText::new(
+                        "Dica: feche o jogo/launcher (Steam, Epic) antes de tentar de novo. A Lixeira de outro disco também pode recusar pastas grandes.",
+                    )
+                    .size(9.0)
+                    .color(theme::TEXT_MUTED),
+                );
+                ui.horizontal(|ui| {
+                    if theme::secondary_button(ui, "Dispensar").clicked() {
+                        dismiss = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::danger_button(ui, "Excluir permanentemente")
+                            .on_hover_text(
+                                "Ignora a Lixeira e apaga diretamente, limpando atributos somente-leitura.",
+                            )
+                            .clicked()
+                        {
+                            force = true;
+                        }
+                        if steam_locked
+                            && theme::secondary_button(ui, "Fechar Steam e tentar")
+                                .on_hover_text(
+                                    "Encerra steam.exe e steamwebhelper.exe e tenta remover novamente.",
+                                )
+                                .clicked()
+                        {
+                            close_steam = true;
+                        }
+                    });
+                });
+            });
+        });
+
+    if dismiss {
+        modal.files_failed.clear();
+    }
+    if force {
+        action.force_permanent = true;
+    }
+    if close_steam {
+        action.close_steam = true;
+    }
+}
+
 impl D4leteApp {
     fn render_files_step(
         ui: &mut egui::Ui,
@@ -882,6 +994,7 @@ impl D4leteApp {
             ),
         );
         render_mode_banner(ui, modal, hidden, false);
+        render_files_failure(ui, modal, &mut action);
         render_step_error(ui, modal);
         ui.add_space(4.0);
 
@@ -2251,6 +2364,49 @@ impl D4leteApp {
             self.show_toast(format!("{} processo(s) encerrado(s).", killed), killed == 0);
             self.trigger_preflight_check();
         }
+        let failed_file_ids: Vec<String> = self
+            .modal
+            .as_ref()
+            .map(|modal| {
+                modal
+                    .files_failed
+                    .iter()
+                    .filter_map(|value| {
+                        value
+                            .get("id")
+                            .and_then(|id| id.as_str())
+                            .map(|id| id.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if (files_action.force_permanent || files_action.close_steam)
+            && !failed_file_ids.is_empty()
+        {
+            let recycle = self
+                .modal
+                .as_ref()
+                .map(|modal| modal.send_to_recycle_bin)
+                .unwrap_or(true);
+            let (kill_steam, clear_readonly, permanent) = if files_action.close_steam {
+                (true, false, !recycle)
+            } else {
+                (false, true, true)
+            };
+            if let Some(ref mut modal) = self.modal {
+                modal.stage = UninstallStage::CleaningJunkFiles;
+                modal.advance_after_files_delete = false;
+            }
+            self.start_junk_delete_with(
+                failed_file_ids,
+                permanent,
+                false,
+                kill_steam,
+                clear_readonly,
+            );
+            return;
+        }
+
         if close_modal {
             self.modal = None;
         }
