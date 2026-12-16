@@ -96,6 +96,8 @@ pub struct UninstallBatchResponse {
     pub restore_point_created: bool,
     #[serde(default)]
     pub restore_point_error: Option<String>,
+    #[serde(default)]
+    pub used_interactive: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

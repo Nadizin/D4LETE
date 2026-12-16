@@ -2,6 +2,12 @@
 
 Desinstalador nativo e utilitário de limpeza para Windows (64-bit `x64`), com interface minimalista em **Obsidian Black & Silver**, construído em **Rust (`eframe`/`egui`)** + motor auxiliar **.NET 8 (`BcuBridge`)**.
 
+## Correções da v2.1.3
+
+- **Espera real pelo desinstalador**: o motor agora monitora toda a árvore de processos do desinstalador (capturando instaladores multi-processo como NSIS, Inno Setup, Electron e MSI) e exibe a tela **Aguardando Desinstalação** antes de varrer as sobras, evitando erros com chaves ou arquivos que o próprio programa ainda ia apagar.
+- **Exclusão idempotente no Registro e arquivos**: chaves, valores e arquivos já removidos pelo desinstalador durante o processo não geram mais falha nem ficam listados na varredura, e eventuais erros reais no Registro exibem o motivo detalhado.
+- **Lista de programas com paridade ao Revo Uninstaller / Windows**: oculta entradas internas sem `DisplayName` (como subcomponentes internos da Adobe e chaves ocultas do sistema), pacotes `NonRemovable` do Windows, extensões MSIX esparsas e pacotes de idioma, mantendo a opção **Sistema** para usuários avançados que desejem ver tudo.
+
 ## Correções da v2.1.2
 
 - Pastas de jogos em outros discos ou com arquivos em uso agora mostram o **erro real** e oferecem **Excluir permanentemente**.
@@ -47,8 +53,8 @@ Desinstalador nativo e utilitário de limpeza para Windows (64-bit `x64`), com i
 
 Acesse a aba **[Releases](../../releases)** para baixar:
 
-- **`D4LETE-v2.1.2-win-x64-Setup.exe`** — Instalador completo para Windows (Menu Iniciar, opção de atalho na Área de Trabalho e desinstalador no Painel de Controle).
-- **`D4LETE-v2.1.2-win-x64-Portable.zip`** — Versão portátil (extraia e execute `D4LETE.exe`, sem instalação).
+- **`D4LETE-v2.1.3-win-x64-Setup.exe`** — Instalador completo para Windows (Menu Iniciar, opção de atalho na Área de Trabalho e desinstalador no Painel de Controle).
+- **`D4LETE-v2.1.3-win-x64-Portable.zip`** — Versão portátil (extraia e execute `D4LETE.exe`, sem instalação).
 
 > Ambos os pacotes já incluem as dependências necessárias (self-contained `win-x64`).
 

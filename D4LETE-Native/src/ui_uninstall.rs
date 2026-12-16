@@ -1673,6 +1673,7 @@ impl D4leteApp {
         let can_close = matches!(
             stage,
             UninstallStage::Confirm
+                | UninstallStage::WaitingToScan
                 | UninstallStage::ReviewJunkFiles
                 | UninstallStage::ReviewJunkRegistry
                 | UninstallStage::Done
@@ -1707,12 +1708,15 @@ impl D4leteApp {
             };
             let apps_extra = ((apps_len.saturating_sub(1)) as f32 * 34.0).min(80.0);
             (412.0 + preflight_h + apps_extra).min(screen.height() - 32.0)
+        } else if stage == UninstallStage::WaitingToScan {
+            430.0_f32.min(screen.height() - 32.0)
         } else {
             (screen.height() - 32.0).clamp(560.0, 720.0)
         };
 
         let mut close_modal = false;
         let mut trigger_start = false;
+        let mut trigger_scan_ids: Option<Vec<String>> = None;
         let mut files_action = JunkStepAction::default();
         let mut registry_action = JunkStepAction::default();
         let mut finish_and_refresh = false;
@@ -1752,6 +1756,7 @@ impl D4leteApp {
                     let header_title = match stage {
                         UninstallStage::Confirm => "Desinstalar Programas",
                         UninstallStage::Uninstalling => "Executando Desinstaladores",
+                        UninstallStage::WaitingToScan => "Aguardando Desinstalação",
                         UninstallStage::ScanningJunk => "Analisando Sobras e Resíduos",
                         UninstallStage::ReviewJunkFiles => "Sobras de arquivos e pastas",
                         UninstallStage::CleaningJunkFiles => "Removendo Arquivos e Pastas",
@@ -1780,7 +1785,7 @@ impl D4leteApp {
                             })
                             .clicked()
                             {
-                                if stage == UninstallStage::Done {
+                                if matches!(stage, UninstallStage::Done | UninstallStage::WaitingToScan) {
                                     finish_and_refresh = true;
                                 } else {
                                     close_modal = true;
@@ -1796,6 +1801,9 @@ impl D4leteApp {
                 let subtitle = match stage {
                     UninstallStage::Confirm => {
                         "Escolha o modo de limpeza. As sobras serão revisadas em duas etapas: arquivos e depois Registro."
+                    }
+                    UninstallStage::WaitingToScan => {
+                        "Conclua o desinstalador do programa antes de verificar as sobras."
                     }
                     UninstallStage::ReviewJunkFiles => {
                         "Etapa 1 de 2 — revise e exclua as sobras de arquivos e pastas. O Registro vem em seguida."
@@ -2080,6 +2088,138 @@ impl D4leteApp {
                                         .clicked()
                                     {
                                         close_modal = true;
+                                    }
+                                });
+                            });
+                        });
+                    }
+                    UninstallStage::WaitingToScan => {
+                        ui.add_space(4.0);
+                        Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(251, 191, 36, 16))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(251, 191, 36, 70),
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Termine a desinstalação na janela do programa antes de avançar")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(theme::ACCENT_AMBER),
+                                    );
+                                    ui.add_space(5.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Alguns instaladores abrem janelas próprias ou removem arquivos e chaves em segundo plano. Só clique em \"Verificar Sobras\" depois que o programa terminar completamente de desinstalar para evitar erros com registros que ele mesmo apagou.",
+                                        )
+                                        .size(11.5)
+                                        .color(theme::TEXT_SILVER),
+                                    );
+                                });
+                            });
+
+                        ui.add_space(10.0);
+                        if let Some(ref r) = modal.result {
+                            Frame::NONE
+                                .fill(theme::BG_CARD)
+                                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(9))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} de {} desinstalador(es) iniciado(s) / concluído(s):",
+                                                r.succeeded_ids.len(),
+                                                r.results.len()
+                                            ))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                        );
+                                        ui.add_space(6.0);
+                                        ScrollArea::vertical()
+                                            .id_salt("modal_waiting_scan_apps")
+                                            .max_height(110.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                for item in &r.results {
+                                                    ui.horizontal(|ui| {
+                                                        let (tag, col) = if item.success {
+                                                            ("OK", theme::ACCENT_EMERALD)
+                                                        } else {
+                                                            ("FALHA", theme::ACCENT_RED)
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(tag)
+                                                                .font(FontId::monospace(9.5))
+                                                                .strong()
+                                                                .color(col),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(&item.name)
+                                                                .size(11.5)
+                                                                .color(Color32::WHITE),
+                                                        );
+                                                        if let Some(ref err) = item.error {
+                                                            ui.label(
+                                                                RichText::new(format!("— {}", err))
+                                                                    .size(10.5)
+                                                                    .color(theme::ACCENT_RED),
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                        if r.restore_point_created {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new("Ponto de restauração criado antes da remoção.")
+                                                    .size(11.0)
+                                                    .color(theme::ACCENT_EMERALD),
+                                            );
+                                        } else if let Some(ref rp_err) = r.restore_point_error {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(format!("Aviso (Ponto de Restauração): {}", rp_err))
+                                                    .size(11.0)
+                                                    .color(theme::ACCENT_AMBER),
+                                            );
+                                        }
+                                    });
+                                });
+                        }
+
+                        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(mode) = Self::render_mode_selector(ui, modal.clean_mode) {
+                                    modal.clean_mode = mode;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let succ = modal
+                                        .result
+                                        .as_ref()
+                                        .map(|r| r.succeeded_ids.clone())
+                                        .unwrap_or_default();
+                                    if theme::primary_button(ui, "Verificar Sobras")
+                                        .on_hover_text("Procura arquivos, pastas e registros restantes após o desinstalador terminar.")
+                                        .clicked()
+                                        && !succ.is_empty()
+                                    {
+                                        modal.stage = UninstallStage::ScanningJunk;
+                                        trigger_scan_ids = Some(succ);
+                                    }
+                                    if theme::secondary_button(ui, "Pular e Concluir")
+                                        .on_hover_text("Conclui sem procurar arquivos ou chaves residuais.")
+                                        .clicked()
+                                    {
+                                        modal.stage = UninstallStage::Done;
                                     }
                                 });
                             });
@@ -2412,6 +2552,9 @@ impl D4leteApp {
         }
         if trigger_start {
             self.start_uninstall_job();
+        }
+        if let Some(ids) = trigger_scan_ids {
+            self.start_junk_scan(ids);
         }
         if let Some(ids) = files_action.delete_ids.take() {
             let permanent = if let Some(ref mut m) = self.modal {

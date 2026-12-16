@@ -167,8 +167,8 @@ namespace BcuBridge
             UninstallToolsGlobalConfig.ScanStoreApps = true;
             UninstallToolsGlobalConfig.ScanSteam = true;
             UninstallToolsGlobalConfig.ScanOculus = true;
-            UninstallToolsGlobalConfig.ScanChocolatey = true;
-            UninstallToolsGlobalConfig.ScanScoop = true;
+            UninstallToolsGlobalConfig.ScanChocolatey = false;
+            UninstallToolsGlobalConfig.ScanScoop = false;
             UninstallToolsGlobalConfig.ScanWinFeatures = false;
             UninstallToolsGlobalConfig.ScanWinUpdates = false;
             UninstallToolsGlobalConfig.ScanPreDefined = false;
@@ -209,6 +209,213 @@ namespace BcuBridge
             });
         }
 
+        private sealed class StorePkgInfo
+        {
+            public string FullName { get; set; }
+            public string Name { get; set; }
+            public string DisplayName { get; set; }
+            public string PublisherDisplayName { get; set; }
+            public string InstalledPath { get; set; }
+            public string EffectivePath { get; set; }
+            public string EffectiveExternalPath { get; set; }
+            public string LogoPath { get; set; }
+            public DateTime InstalledDate { get; set; }
+            public bool IsFramework { get; set; }
+            public bool IsResourcePackage { get; set; }
+            public bool IsSystemSignature { get; set; }
+        }
+
+        private static bool PassesStandardArpRegistryFilter(string registryPath, bool includeWinUpdates)
+        {
+            if (string.IsNullOrWhiteSpace(registryPath))
+                return false;
+
+            try
+            {
+                using var key = RegistryTools.OpenRegistryKey(registryPath, false);
+                if (key == null)
+                    return false;
+
+                var displayName = key.GetValue("DisplayName") as string;
+                if (string.IsNullOrWhiteSpace(displayName))
+                    return false;
+
+                var uninstallStr = key.GetValue("UninstallString") as string;
+                var quietStr = key.GetValue("QuietUninstallString") as string;
+                if (string.IsNullOrWhiteSpace(uninstallStr) && string.IsNullOrWhiteSpace(quietStr))
+                    return false;
+
+                var sysComp = key.GetValue("SystemComponent");
+                if (sysComp != null)
+                {
+                    try
+                    {
+                        if (Convert.ToInt32(sysComp, CultureInfo.InvariantCulture) == 1)
+                            return false;
+                    }
+                    catch { }
+                }
+
+                var parentKey = key.GetValue("ParentKeyName") as string;
+                if (!string.IsNullOrWhiteSpace(parentKey))
+                    return false;
+
+                if (!includeWinUpdates)
+                {
+                    var releaseType = key.GetValue("ReleaseType") as string;
+                    if (!string.IsNullOrWhiteSpace(releaseType))
+                        return false;
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static Task<HashSet<string>> QueryNonRemovableAppxAsync()
+        {
+            return Task.Run(() =>
+            {
+                var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = "powershell.exe",
+                        Arguments = "-NoProfile -NonInteractive -Command \"Get-AppxPackage | Where-Object { $_.NonRemovable } | ForEach-Object { $_.PackageFullName }\"",
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = false,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                    using var proc = Process.Start(psi);
+                    if (proc != null)
+                    {
+                        var output = proc.StandardOutput.ReadToEnd();
+                        proc.WaitForExit(6000);
+                        foreach (var line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            var trimmed = line.Trim();
+                            if (!string.IsNullOrEmpty(trimmed))
+                                set.Add(trimmed);
+                        }
+                    }
+                }
+                catch { }
+                return set;
+            });
+        }
+
+        private static Dictionary<string, StorePkgInfo> QueryUserStorePackages()
+        {
+            var map = new Dictionary<string, StorePkgInfo>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var pm = new Windows.Management.Deployment.PackageManager();
+                foreach (var pkg in pm.FindPackagesForUser(""))
+                {
+                    try
+                    {
+                        if (pkg.IsFramework || pkg.IsResourcePackage)
+                            continue;
+
+                        string installedPath = "";
+                        try { installedPath = pkg.InstalledLocation?.Path ?? ""; } catch { }
+                        string effectivePath = "";
+                        try { effectivePath = pkg.EffectiveLocation?.Path ?? ""; } catch { }
+                        string logoPath = "";
+                        try { logoPath = pkg.Logo?.LocalPath ?? ""; } catch { }
+                        DateTime installedDate = DateTime.MinValue;
+                        try { installedDate = pkg.InstalledDate.LocalDateTime; } catch { }
+
+                        var info = new StorePkgInfo
+                        {
+                            FullName = pkg.Id?.FullName ?? "",
+                            Name = pkg.Id?.Name ?? "",
+                            DisplayName = pkg.DisplayName ?? "",
+                            PublisherDisplayName = pkg.PublisherDisplayName ?? "",
+                            InstalledPath = installedPath,
+                            EffectivePath = effectivePath,
+                            EffectiveExternalPath = "",
+                            LogoPath = logoPath,
+                            InstalledDate = installedDate,
+                            IsFramework = pkg.IsFramework,
+                            IsResourcePackage = pkg.IsResourcePackage,
+                            IsSystemSignature = pkg.SignatureKind == Windows.ApplicationModel.PackageSignatureKind.System
+                        };
+                        if (!string.IsNullOrEmpty(info.FullName))
+                            map[info.FullName] = info;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return map;
+        }
+
+        private static bool IsExcludedStorePackage(string fullName, StorePkgInfo meta, HashSet<string> nonRemovableSet)
+        {
+            if (!string.IsNullOrWhiteSpace(fullName) && nonRemovableSet.Contains(fullName))
+                return true;
+
+            if (meta == null)
+                return false;
+
+            if (meta.IsFramework || meta.IsResourcePackage || meta.IsSystemSignature)
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(meta.EffectiveExternalPath))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(meta.EffectivePath) &&
+                !string.IsNullOrWhiteSpace(meta.InstalledPath) &&
+                !PathTools.PathsEqual(meta.EffectivePath, meta.InstalledPath))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(meta.Name) &&
+                meta.Name.StartsWith("Microsoft.LanguageExperiencePack", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(meta.InstalledPath))
+            {
+                try
+                {
+                    var manifestPath = Path.Combine(meta.InstalledPath, "AppxManifest.xml");
+                    if (File.Exists(manifestPath))
+                    {
+                        var raw = File.ReadAllText(manifestPath);
+                        if (raw.IndexOf("AllowExternalContent", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            raw.IndexOf("windows.localExperiencePack", StringComparison.OrdinalIgnoreCase) >= 0)
+                            return true;
+                    }
+                }
+                catch { }
+            }
+
+            return false;
+        }
+
+        private static Task RemoveStorePackageAsync(string fullName)
+        {
+            var pm = new Windows.Management.Deployment.PackageManager();
+            var op = pm.RemovePackageAsync(fullName);
+            using var done = new ManualResetEvent(false);
+            op.Completed += (_, _) => done.Set();
+            done.WaitOne();
+
+            if (op.Status == Windows.Foundation.AsyncStatus.Error)
+            {
+                var res = op.GetResults();
+                throw new IOException(string.IsNullOrWhiteSpace(res?.ErrorText) ? "Falha ao remover aplicativo da Store." : res.ErrorText);
+            }
+            if (op.Status == Windows.Foundation.AsyncStatus.Canceled)
+                throw new OperationCanceledException("Remoção do aplicativo cancelada.");
+            return Task.CompletedTask;
+        }
+
         private static object HandleListApps(string reqId, JsonElement payload)
         {
             bool includeSystem = GetBool(payload, "includeSystem", false);
@@ -220,6 +427,9 @@ namespace BcuBridge
             UninstallToolsGlobalConfig.ScanWinUpdates = includeWinUpdates;
             UninstallToolsGlobalConfig.ScanDrives = scanDrives;
 
+            var nonRemovableTask = QueryNonRemovableAppxAsync();
+            var userStorePkgs = QueryUserStorePackages();
+
             var lastEmit = Environment.TickCount64;
             var entries = ApplicationUninstallerFactory.GetUninstallerEntries(report =>
             {
@@ -230,17 +440,83 @@ namespace BcuBridge
                     EmitProgress(reqId, "scan_apps", report.CurrentCount, report.TotalCount,
                         report.Inner?.Message ?? report.Message ?? "Escaneando programas...");
                 }
-            });
+            }).ToList();
+
+            HashSet<string> nonRemovableSet;
+            try { nonRemovableSet = nonRemovableTask.GetAwaiter().GetResult(); }
+            catch { nonRemovableSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase); }
+
+            // Fallback when StoreAppHelper.exe cannot run (e.g. non-elevated session)
+            bool hasStoreFromFactory = entries.Any(e => e.UninstallerKind == UninstallerType.StoreApp);
+            if (!hasStoreFromFactory && userStorePkgs.Count > 0)
+            {
+                var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                foreach (var pkg in userStorePkgs.Values)
+                {
+                    if (string.IsNullOrWhiteSpace(pkg.InstalledPath) || !Directory.Exists(pkg.InstalledPath))
+                        continue;
+
+                    bool inWindowsDir = !string.IsNullOrWhiteSpace(winDir) &&
+                        pkg.InstalledPath.StartsWith(winDir, StringComparison.OrdinalIgnoreCase);
+                    bool sysComp = pkg.IsSystemSignature || inWindowsDir;
+
+                    var cmd = $"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Remove-AppxPackage -Package '{pkg.FullName}'\"";
+                    var sep = pkg.FullName.IndexOf('_');
+                    var synthetic = new ApplicationUninstallerEntry
+                    {
+                        Comment = pkg.FullName,
+                        CacheIdOverride = pkg.FullName,
+                        RatingId = sep >= 0 ? pkg.FullName.Substring(0, sep) : pkg.FullName,
+                        DisplayName = string.IsNullOrWhiteSpace(pkg.DisplayName) ? pkg.Name : pkg.DisplayName,
+                        Publisher = pkg.PublisherDisplayName ?? "",
+                        DisplayIcon = pkg.LogoPath ?? "",
+                        UninstallString = cmd,
+                        QuietUninstallString = cmd,
+                        IsValid = true,
+                        UninstallerKind = UninstallerType.StoreApp,
+                        InstallLocation = pkg.InstalledPath,
+                        InstallDate = pkg.InstalledDate,
+                        IsProtected = pkg.IsSystemSignature,
+                        SystemComponent = sysComp
+                    };
+                    entries.Add(synthetic);
+                }
+            }
 
             CachedApps.Clear();
-            CachedAppsList = entries.ToList();
+            CachedAppsList = entries;
 
             var list = new List<AppDto>(entries.Count);
             int idx = 0;
             foreach (var entry in entries)
             {
-                if (!includeSystem && (entry.SystemComponent || (entry.IsUpdate && !includeWinUpdates)))
-                    continue;
+                if (entry.UninstallerKind == UninstallerType.StoreApp)
+                {
+                    userStorePkgs.TryGetValue(entry.Comment ?? "", out var meta);
+                    if (meta != null && !string.IsNullOrWhiteSpace(meta.DisplayName) &&
+                        (string.IsNullOrWhiteSpace(entry.DisplayName) ||
+                         entry.DisplayName.StartsWith("ms-resource:", StringComparison.OrdinalIgnoreCase) ||
+                         entry.DisplayName.Equals(entry.Comment, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        entry.DisplayName = meta.DisplayName;
+                    }
+                    if (meta != null && string.IsNullOrWhiteSpace(entry.DisplayIcon) && !string.IsNullOrWhiteSpace(meta.LogoPath))
+                        entry.DisplayIcon = meta.LogoPath;
+
+                    if (!includeSystem)
+                    {
+                        if (entry.SystemComponent || entry.IsProtected || IsExcludedStorePackage(entry.Comment, meta, nonRemovableSet))
+                            continue;
+                    }
+                }
+                else if (!includeSystem)
+                {
+                    if (entry.SystemComponent || (entry.IsUpdate && !includeWinUpdates))
+                        continue;
+
+                    if (!PassesStandardArpRegistryFilter(entry.RegistryPath, includeWinUpdates))
+                        continue;
+                }
 
                 var hash = (uint)(entry.GetCacheId() ?? entry.DisplayName ?? "").GetHashCode();
                 var id = $"app_{idx++}_{hash}";
@@ -312,17 +588,35 @@ namespace BcuBridge
             try
             {
                 using var icon = e.GetIcon();
-                if (icon == null) return null;
-                using var bmp = icon.ToBitmap();
-                using var resized = new Bitmap(bmp, new Size(32, 32));
-                using var ms = new MemoryStream();
-                resized.Save(ms, ImageFormat.Png);
-                return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+                if (icon != null)
+                {
+                    using var bmp = icon.ToBitmap();
+                    using var resized = new Bitmap(bmp, new Size(32, 32));
+                    using var ms = new MemoryStream();
+                    resized.Save(ms, ImageFormat.Png);
+                    return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+                }
             }
-            catch
+            catch { }
+
+            if (e.UninstallerKind == UninstallerType.StoreApp)
             {
-                return null;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(e.DisplayIcon) && File.Exists(e.DisplayIcon))
+                    {
+                        using var orig = new Bitmap(e.DisplayIcon);
+                        using var resized = new Bitmap(orig, new Size(32, 32));
+                        using var ms = new MemoryStream();
+                        resized.Save(ms, ImageFormat.Png);
+                        return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+                    }
+                }
+                catch { }
+                return TryExtractPngLogoBase64(e.InstallLocation);
             }
+
+            return null;
         }
 
         private static string TryExtractFileIconBase64(string filePath)
@@ -456,6 +750,144 @@ namespace BcuBridge
                 });
         }
 
+        private const uint TH32CS_SNAPPROCESS = 0x00000002;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROCESSENTRY32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public UIntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private static readonly HashSet<string> IgnoredDescendantProcesses = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "explorer", "steam", "steamwebhelper", "gameoverlayui",
+            "epicgameslauncher", "upc", "ubisoftconnect", "eadesktop", "battlenet",
+            "creative cloud", "ccxprocess", "adobe desktop service",
+            "chrome", "msedge", "firefox", "opera", "brave", "vivaldi",
+            "conhost"
+        };
+
+        private static Dictionary<int, (int parentPid, string exeName)> SnapshotProcessTree()
+        {
+            var map = new Dictionary<int, (int, string)>();
+            var snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap == IntPtr.Zero || snap == new IntPtr(-1))
+                return map;
+
+            try
+            {
+                var pe = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32W>() };
+                if (Process32FirstW(snap, ref pe))
+                {
+                    do
+                    {
+                        var exe = Path.GetFileNameWithoutExtension(pe.szExeFile ?? "");
+                        map[(int)pe.th32ProcessID] = ((int)pe.th32ParentProcessID, exe);
+                    }
+                    while (Process32NextW(snap, ref pe));
+                }
+            }
+            finally
+            {
+                CloseHandle(snap);
+            }
+            return map;
+        }
+
+        private static int WaitForProcessTree(Process rootProc)
+        {
+            if (rootProc == null) return 0;
+
+            int rootPid = 0;
+            try { rootPid = rootProc.Id; } catch { }
+
+            var tracked = new Dictionary<int, long>();
+            long nowMs = Environment.TickCount64;
+            if (rootPid > 0)
+                tracked[rootPid] = nowMs;
+
+            int idleCycles = 0;
+            while (true)
+            {
+                nowMs = Environment.TickCount64;
+                var snap = SnapshotProcessTree();
+
+                bool added;
+                do
+                {
+                    added = false;
+                    foreach (var kv in snap)
+                    {
+                        int pid = kv.Key;
+                        int ppid = kv.Value.parentPid;
+                        string exe = kv.Value.exeName;
+                        if (pid <= 4 || tracked.ContainsKey(pid)) continue;
+                        if (IgnoredDescendantProcesses.Contains(exe)) continue;
+                        if (tracked.TryGetValue(ppid, out long parentLastAlive) && (nowMs - parentLastAlive) <= 2500)
+                        {
+                            tracked[pid] = nowMs;
+                            added = true;
+                        }
+                    }
+                } while (added);
+
+                int liveCount = 0;
+                foreach (var pid in tracked.Keys.ToList())
+                {
+                    if (snap.ContainsKey(pid))
+                    {
+                        tracked[pid] = nowMs;
+                        liveCount++;
+                    }
+                }
+
+                if (liveCount > 0)
+                {
+                    idleCycles = 0;
+                }
+                else
+                {
+                    idleCycles++;
+                    if (idleCycles >= 3)
+                        break;
+                }
+
+                Thread.Sleep(250);
+            }
+
+            try
+            {
+                rootProc.WaitForExit(1000);
+                return rootProc.HasExited ? rootProc.ExitCode : 0;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
         private static object HandleUninstallApps(string reqId, JsonElement payload)
         {
             var ids = payload.GetProperty("ids").EnumerateArray().Select(x => x.GetString()).Where(x => x != null).ToList();
@@ -507,6 +939,7 @@ namespace BcuBridge
             var results = new List<object>();
             var succeededIds = new List<string>();
             var resolved = new List<(string id, ApplicationUninstallerEntry entry)>();
+            int interactiveUsed = !silent ? 1 : 0;
 
             foreach (var id in ids)
             {
@@ -555,19 +988,23 @@ namespace BcuBridge
 
                 try
                 {
-                    var proc = target.entry.RunUninstaller(silent, false);
-                    int exitCode = 0;
-                    if (proc != null)
+                    if (target.entry.UninstallerKind == UninstallerType.StoreApp &&
+                        !string.IsNullOrWhiteSpace(target.entry.Comment) &&
+                        (target.entry.UninstallString ?? "").StartsWith("powershell.exe", StringComparison.OrdinalIgnoreCase))
                     {
-                        proc.WaitForExit();
-                        exitCode = proc.ExitCode;
+                        RemoveStorePackageAsync(target.entry.Comment).GetAwaiter().GetResult();
+                        return new { target.id, name = target.entry.DisplayName, success = true, error = (string)null };
                     }
+
+                    using var proc = target.entry.RunUninstaller(silent, false);
+                    int exitCode = WaitForProcessTree(proc);
 
                     if (silent && exitCode != 0 && retryFailedQuiet && target.entry.UninstallPossible)
                     {
+                        Interlocked.Exchange(ref interactiveUsed, 1);
                         EmitProgress(reqId, "uninstall", index, total, $"Tentando modo interativo em {target.entry.DisplayName}...");
-                        var retryProc = target.entry.RunUninstaller(false, false);
-                        retryProc?.WaitForExit();
+                        using var retryProc = target.entry.RunUninstaller(false, false);
+                        WaitForProcessTree(retryProc);
                     }
 
                     return new { target.id, name = target.entry.DisplayName, success = true, error = (string)null };
@@ -582,9 +1019,10 @@ namespace BcuBridge
                     {
                         try
                         {
+                            Interlocked.Exchange(ref interactiveUsed, 1);
                             EmitProgress(reqId, "uninstall", index, total, $"Tentando modo interativo em {target.entry.DisplayName}...");
-                            var retryProc = target.entry.RunUninstaller(false, false);
-                            retryProc?.WaitForExit();
+                            using var retryProc = target.entry.RunUninstaller(false, false);
+                            WaitForProcessTree(retryProc);
                             return new { target.id, name = target.entry.DisplayName, success = true, error = (string)null };
                         }
                         catch (Exception ex2)
@@ -602,6 +1040,9 @@ namespace BcuBridge
                 var quietItems = resolved.Where(r => r.entry.QuietUninstallPossible).ToList();
                 var loudItems = resolved.Where(r => !r.entry.QuietUninstallPossible).ToList();
                 int doneIdx = 0;
+
+                if (loudItems.Count > 0)
+                    Interlocked.Exchange(ref interactiveUsed, 1);
 
                 foreach (var l in loudItems)
                 {
@@ -636,7 +1077,8 @@ namespace BcuBridge
                 }
             }
 
-            return new { results, succeededIds, restorePointCreated, restorePointError };
+            bool usedInteractive = interactiveUsed != 0;
+            return new { results, succeededIds, restorePointCreated, restorePointError, usedInteractive };
         }
 
         private static object HandleModifyApp(JsonElement payload)
@@ -838,6 +1280,32 @@ namespace BcuBridge
             return output;
         }
 
+        private static bool JunkItemStillExists(IJunkResult item)
+        {
+            try
+            {
+                // Order is critical: RegistryValueJunk inherits from RegistryKeyJunk.
+                if (item is RegistryValueJunk rvj)
+                {
+                    using var key = RegistryTools.OpenRegistryKey(rvj.FullRegKeyPath, false);
+                    if (key == null) return false;
+                    var targetName = rvj.ValueName ?? "";
+                    return key.GetValueNames().Any(n => string.Equals(n, targetName, StringComparison.OrdinalIgnoreCase));
+                }
+                else if (item is RegistryKeyJunk rkj)
+                {
+                    return rkj.RegKeyExists();
+                }
+                else if (item is FileSystemJunk fsj)
+                {
+                    var full = fsj.Path?.FullName;
+                    return !string.IsNullOrWhiteSpace(full) && (File.Exists(full) || Directory.Exists(full));
+                }
+            }
+            catch { }
+            return true;
+        }
+
         private static object HandleScanJunk(string reqId, JsonElement payload)
         {
             var ids = payload.GetProperty("ids").EnumerateArray().Select(x => x.GetString()).Where(x => x != null).ToList();
@@ -857,7 +1325,7 @@ namespace BcuBridge
                     EmitProgress(reqId, "scan_junk", report.CurrentCount, report.TotalCount,
                         report.Message ?? "Procurando arquivos e registros residuais...");
                 }
-            });
+            }).Where(JunkItemStillExists).ToList();
 
             return CacheAndMapJunk(junkItems);
         }
@@ -959,10 +1427,13 @@ namespace BcuBridge
                 catch { }
             }
 
-            // Sort like BCU: processes first, startup nodes second, then files/registry
+            // Order: processes -> startup nodes -> files -> registry values -> registry keys (deepest first)
             var ordered = targets
                 .OrderByDescending(t => t.item is RunProcessJunk)
                 .ThenByDescending(t => t.item is StartupJunkNode)
+                .ThenByDescending(t => t.item is FileSystemJunk)
+                .ThenByDescending(t => t.item is RegistryValueJunk)
+                .ThenByDescending(t => t.item is RegistryKeyJunk rkj ? rkj.FullRegKeyPath.Length : 0)
                 .ToList();
 
             int deleted = 0;
@@ -972,17 +1443,91 @@ namespace BcuBridge
             {
                 try
                 {
-                    if (permanent && item is FileSystemJunk fsj)
+                    // Order is critical: RegistryValueJunk inherits from RegistryKeyJunk.
+                    if (item is RegistryValueJunk rvj)
                     {
-                        if (fsj.Path is DirectoryInfo di && di.Exists)
-                            di.Delete(true);
-                        else if (fsj.Path is FileInfo fi && fi.Exists)
-                            fi.Delete();
+                        using var roKey = RegistryTools.OpenRegistryKey(rvj.FullRegKeyPath, false);
+                        if (roKey == null)
+                        {
+                            CachedJunk.Remove(id);
+                            deleted++;
+                            continue;
+                        }
+                        var targetVal = rvj.ValueName ?? "";
+                        bool hasVal = roKey.GetValueNames().Any(n => string.Equals(n, targetVal, StringComparison.OrdinalIgnoreCase));
+                        if (!hasVal)
+                        {
+                            CachedJunk.Remove(id);
+                            deleted++;
+                            continue;
+                        }
+
+                        using var rwKey = RegistryTools.OpenRegistryKey(rvj.FullRegKeyPath, true);
+                        if (rwKey == null)
+                        {
+                            using var recheck = RegistryTools.OpenRegistryKey(rvj.FullRegKeyPath, false);
+                            if (recheck == null)
+                            {
+                                CachedJunk.Remove(id);
+                                deleted++;
+                                continue;
+                            }
+                            throw new UnauthorizedAccessException("Sem permissão de escrita na chave do Registro (execute como Administrador).");
+                        }
+                        rwKey.DeleteValue(rvj.ValueName, false);
+                    }
+                    else if (item is RegistryKeyJunk rkj)
+                    {
+                        if (!rkj.RegKeyExists())
+                        {
+                            CachedJunk.Remove(id);
+                            deleted++;
+                            continue;
+                        }
+
+                        using var parentKey = RegistryTools.OpenRegistryKey(rkj.RegKeyParentPath, true);
+                        if (parentKey == null)
+                        {
+                            if (!rkj.RegKeyExists())
+                            {
+                                CachedJunk.Remove(id);
+                                deleted++;
+                                continue;
+                            }
+                            throw new UnauthorizedAccessException("Sem permissão de Administrador para abrir a chave pai no Registro.");
+                        }
+
+                        parentKey.DeleteSubKeyTree(rkj.RegKeyName, false);
+                        if (rkj.RegKeyExists())
+                            throw new IOException("A chave do Registro permanece após a exclusão (permissão insuficiente ou chave protegida).");
+                    }
+                    else if (item is FileSystemJunk fsj)
+                    {
+                        var full = fsj.Path?.FullName;
+                        if (string.IsNullOrWhiteSpace(full) || (!File.Exists(full) && !Directory.Exists(full)))
+                        {
+                            CachedJunk.Remove(id);
+                            deleted++;
+                            continue;
+                        }
+
+                        if (permanent)
+                        {
+                            if (fsj.Path is DirectoryInfo di && di.Exists)
+                                di.Delete(true);
+                            else if (fsj.Path is FileInfo fi && fi.Exists)
+                                fi.Delete();
+                        }
+                        else
+                        {
+                            item.Delete();
+                        }
                     }
                     else
                     {
                         item.Delete();
                     }
+
                     CachedJunk.Remove(id);
                     deleted++;
                 }

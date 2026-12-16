@@ -261,6 +261,7 @@ pub(crate) enum HunterViewMode {
 pub(crate) enum UninstallStage {
     Confirm,
     Uninstalling,
+    WaitingToScan,
     ScanningJunk,
     ReviewJunkFiles,
     CleaningJunkFiles,
@@ -1046,6 +1047,7 @@ impl D4leteApp {
                     }
                 }
                 BgResult::UninstallDone(res) => {
+                    self.progress = None;
                     let mut scan_ids = None;
                     if let Some(ref mut modal) = self.modal {
                         match res {
@@ -1054,8 +1056,12 @@ impl D4leteApp {
                                     && !modal.simulate
                                     && !batch.succeeded_ids.is_empty();
                                 if should_scan {
-                                    scan_ids = Some(batch.succeeded_ids.clone());
-                                    modal.stage = UninstallStage::ScanningJunk;
+                                    if !modal.silent || batch.used_interactive {
+                                        modal.stage = UninstallStage::WaitingToScan;
+                                    } else {
+                                        scan_ids = Some(batch.succeeded_ids.clone());
+                                        modal.stage = UninstallStage::ScanningJunk;
+                                    }
                                 } else {
                                     modal.stage = UninstallStage::Done;
                                 }
@@ -1197,11 +1203,35 @@ impl D4leteApp {
                                     .collect();
                                 remove_deleted_junk(modal, &succeeded);
                                 if !failed_ids.is_empty() {
+                                    let first_fail = del.failed.first();
+                                    let first_name = first_fail
+                                        .and_then(|v| v.get("name"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    let first_err = first_fail
+                                        .and_then(|v| v.get("error"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
                                     modal.error = Some(if elevated {
-                                        format!(
-                                            "{} chave(s)/valor(es) não puderam ser removidos. Eles continuam na lista.",
-                                            failed_ids.len()
-                                        )
+                                        if !first_name.is_empty() && !first_err.is_empty() {
+                                            format!(
+                                                "{} chave(s)/valor(es) não puderam ser removidos ({}: {}).",
+                                                failed_ids.len(),
+                                                first_name,
+                                                first_err
+                                            )
+                                        } else if !first_err.is_empty() {
+                                            format!(
+                                                "{} chave(s)/valor(es) não puderam ser removidos: {}",
+                                                failed_ids.len(),
+                                                first_err
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} chave(s)/valor(es) não puderam ser removidos. Eles continuam na lista.",
+                                                failed_ids.len()
+                                            )
+                                        }
                                     } else {
                                         "Sem permissão de Administrador para alterar o Registro. Abra o D4LETE como Administrador e tente novamente.".to_string()
                                     });
@@ -1356,7 +1386,7 @@ impl D4leteApp {
             .filter(|a| {
                 let cat_ok = match self.app_filter {
                     AppFilter::All => true,
-                    AppFilter::Desktop => a.category == "desktop",
+                    AppFilter::Desktop => a.category == "desktop" || a.category == "game",
                     AppFilter::Store => a.category == "store",
                     AppFilter::Game => a.category == "game",
                     AppFilter::Orphans => a.is_orphaned || !a.is_valid,
@@ -2007,7 +2037,7 @@ impl D4leteApp {
                                         .color(Color32::WHITE),
                                 );
                                 ui.label(
-                                    RichText::new("v2.1")
+                                    RichText::new("v2.1.3")
                                         .font(FontId::monospace(10.0))
                                         .color(theme::TEXT_MUTED),
                                 );
@@ -2559,6 +2589,7 @@ impl D4leteApp {
         let desktop_cnt = self.apps.iter().filter(|a| a.category == "desktop").count();
         let store_cnt = self.apps.iter().filter(|a| a.category == "store").count();
         let game_cnt = self.apps.iter().filter(|a| a.category == "game").count();
+        let normal_cnt = desktop_cnt + game_cnt;
         let orphan_cnt = self.apps.iter().filter(|a| a.is_orphaned || !a.is_valid).count();
         let visible_startups_total = self
             .startup_items
@@ -2598,7 +2629,7 @@ impl D4leteApp {
                 card_w,
                 "PROGRAMAS",
                 &self.apps.len().to_string(),
-                &format!("{} desktop • {} órfãos", desktop_cnt, orphan_cnt),
+                &format!("{} normais • {} Windows", normal_cnt, store_cnt),
             );
             Self::stat_card(
                 ui,
@@ -2646,7 +2677,7 @@ impl D4leteApp {
                         let filters = [
                             (AppFilter::All, "Todos"),
                             (AppFilter::Desktop, "Desktop"),
-                            (AppFilter::Store, "Store"),
+                            (AppFilter::Store, "Windows"),
                             (AppFilter::Game, "Jogos"),
                             (AppFilter::Orphans, "Órfãos"),
                         ];
@@ -2679,7 +2710,7 @@ impl D4leteApp {
                             let f_tip = match f {
                                 AppFilter::All => "Mostra todos os programas detectados.",
                                 AppFilter::Desktop => "Filtra apenas programas tradicionais instalados no computador.",
-                                AppFilter::Store => "Filtra apenas aplicativos da Microsoft Store.",
+                                AppFilter::Store => "Filtra apenas aplicativos do Windows / Microsoft Store.",
                                 AppFilter::Game => "Filtra apenas jogos detectados (Steam, Epic, Xbox, etc.).",
                                 AppFilter::Orphans => "Mostra apenas registros órfãos ou com instalador ausente.",
                             };
