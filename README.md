@@ -1,81 +1,131 @@
-# D4LETE
+<a id="readme-top"></a>
 
-Desinstalador nativo e utilitário de limpeza para Windows (64-bit `x64`), com interface minimalista em **Obsidian Black & Silver**, construído em **Rust (`eframe`/`egui`)** + motor auxiliar **.NET 8 (`BcuBridge`)**.
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![Rust][rust-shield]][rust-url]
+[![.NET 8][dotnet-shield]][dotnet-url]
 
-## Correções da v2.1.3
+<br />
+<div align="center">
+  <a href="https://github.com/Nadizin/D4LETE">
+    <img src="D4LETE/src-tauri/icons/128x128.png" alt="Logo D4LETE" width="80" height="80">
+  </a>
 
-- **Espera real pelo desinstalador**: o motor agora monitora toda a árvore de processos do desinstalador (capturando instaladores multi-processo como NSIS, Inno Setup, Electron e MSI) e exibe a tela **Aguardando Desinstalação** antes de varrer as sobras, evitando erros com chaves ou arquivos que o próprio programa ainda ia apagar.
-- **Exclusão idempotente no Registro e arquivos**: chaves, valores e arquivos já removidos pelo desinstalador durante o processo não geram mais falha nem ficam listados na varredura, e eventuais erros reais no Registro exibem o motivo detalhado.
-- **Lista de programas com paridade ao Revo Uninstaller / Windows**: oculta entradas internas sem `DisplayName` (como subcomponentes internos da Adobe e chaves ocultas do sistema), pacotes `NonRemovable` do Windows, extensões MSIX esparsas e pacotes de idioma, mantendo a opção **Sistema** para usuários avançados que desejem ver tudo.
+  <h3 align="center">D4LETE</h3>
 
-## Correções da v2.1.2
+  <p align="center">
+    Desinstalador nativo e utilitário de limpeza para Windows 64-bit em Rust + .NET 8.
+    <br />
+    <a href="https://github.com/Nadizin/D4LETE/releases"><strong>Baixar v2.1.3 »</strong></a>
+    <br />
+    <br />
+    <a href="https://github.com/Nadizin/D4LETE/issues/new?labels=bug">Reportar Bug</a>
+    &middot;
+    <a href="https://github.com/Nadizin/D4LETE/issues/new?labels=enhancement">Sugerir Melhoria</a>
+  </p>
+</div>
 
-- Pastas de jogos em outros discos ou com arquivos em uso agora mostram o **erro real** e oferecem **Excluir permanentemente**.
-- Quando o caminho contém `\steamapps\`, aparece o botão **Fechar Steam e tentar**, que encerra a Steam e repete a remoção.
-- Itens que já não existem mais no disco são removidos da lista em vez de ficarem presos como "falha".
-- A exclusão permanente limpa atributos **somente-leitura** antes de apagar.
+<details>
+  <summary>Índice</summary>
+  <ol>
+    <li>
+      <a href="#sobre-o-projeto">Sobre o Projeto</a>
+      <ul>
+        <li><a href="#feito-com">Feito Com</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#comecando">Começando</a>
+      <ul>
+        <li><a href="#pre-requisitos">Pré-requisitos</a></li>
+        <li><a href="#instalacao">Instalação</a></li>
+      </ul>
+    </li>
+    <li><a href="#uso">Uso</a></li>
+    <li><a href="#roadmap">Roadmap</a></li>
+    <li><a href="#licenca">Licença</a></li>
+    <li><a href="#contato">Contato</a></li>
+  </ol>
+</details>
 
-## Correções da v2.1.1
+## Sobre o Projeto
 
-- O D4LETE agora **solicita elevação ao abrir**, para conseguir apagar chaves em `HKEY_LOCAL_MACHINE`.
-- A etapa do Registro mostra um aviso e um botão **Reiniciar como Administrador** quando o app não está elevado.
-- O botão de concluir sem itens selecionados agora diz **Finalizar sem apagar**, deixando claro que nada será removido.
+O **D4LETE** é um desinstalador e utilitário de limpeza para Windows (`x64`) com interface em **Obsidian Black & Silver**, construído em **Rust (`eframe`/`egui`)** junto ao motor auxiliar **.NET 8 (`BcuBridge`)**.
 
-## Novidades da v2.1.0
+Ele reúne em um executável só o que normalmente exige vários programas separados:
+- **Desinstalador em fila**: lista programas tradicionais, Microsoft Store, jogos (Steam, Epic, Xbox) e entradas órfãs, com ordenação inteligente, modo silencioso e fallback para modo normal.
+- **Limpeza de sobras em 2 etapas**: primeiro exibe a tabela de arquivos e pastas (com caminho, tamanho, data e confiança) e depois a árvore expansível do Registro do Windows, nos modos **Seguro**, **Moderado** e **Avançado**, com envio para a Lixeira e backup `.reg` opcional.
+- **Gerenciador de inicialização**: controla itens de inicialização, tarefas agendadas e serviços.
+- **Limpeza do Windows e navegadores**: limpa `%TEMP%`, caches de miniaturas/shaders (DirectX, NVIDIA, AMD), logs, Lixeira, `ipconfig /flushdns` e dados de Chrome, Edge, Brave, Opera, Opera GX, Vivaldi e Firefox.
+- **Modo de Caça (Mirinha)**: mira flutuante para identificar e desinstalar/remover janelas, atalhos `.lnk`, ícones da área de trabalho e processos direto na tela.
 
-- **Remoção reformulada em 2 etapas**: primeiro as sobras de **arquivos e pastas**, depois as sobras do **Registro**, como no Revo Uninstaller.
-- **Tabela de arquivos** com caminho, tamanho, data de modificação e nível de confiança.
-- **Árvore do Registro** expansível, com checkbox tri-state por chave, caminho completo e contagem de chaves/valores.
-- **Modos Seguro, Moderado e Avançado** agora controlam de verdade o que é exibido e pré-selecionado, com aviso de itens ocultos e opção de aprofundar.
-- **Padrão configurável** em Configurações e proteção contra exclusões duplicadas de filhos ao apagar uma pasta ou chave pai.
-- Itens que falham ao ser removidos permanecem na lista para nova tentativa.
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 
-## Recursos principais
+### Feito Com
 
-- **Desinstalador Completo**:
-  - Lista aplicativos tradicionais, Microsoft Store e jogos (Steam / Epic / Xbox), além de entradas órfãs.
-  - Desinstalação em fila com **ordenação inteligente**, **modo silencioso** (quando suportado), fallback automático para modo normal, encerramento automático de processos ativos e backup opcional do Registro (`.reg`).
-- **Limpeza em 2 etapas (estilo Revo Uninstaller)**:
-  - Primeiro uma **tabela de arquivos e pastas** com caminho, tamanho, data e confiança.
-  - Depois uma **árvore do Registro** com chaves e valores, caminho completo e contagem de chaves/valores.
-  - Seletor de profundidade **Seguro**, **Moderado** e **Avançado**: o modo filtra o que aparece e já vem marcado, mostrando quantos itens ficaram ocultos.
-  - Exclusão em lote com envio para a Lixeira, backup `.reg` opcional e remoção automática de itens filhos já cobertos por uma pasta ou chave pai.
-- **Gerenciador de Inicialização**:
-  - Paridade com o Gerenciador de Tarefas do Windows por padrão (com opção de exibir Tarefas Agendadas e Serviços), ativação/desativação por checkbox, execução, encerramento de processo e remoção.
-- **Limpar Windows**:
-  - Varredura e limpeza de `%TEMP%`, `Windows\Temp`, caches de miniaturas/ícones, DirectX/NVIDIA/AMD shader caches, relatórios de erro (WER), dumps, logs, Windows Update Download, Delivery Optimization, Prefetch, Lixeira e `ipconfig /flushdns`.
-- **Limpar Navegadores**:
-  - Suporte a Chrome, Edge, Brave, Opera, Opera GX, Vivaldi e Firefox (Cache/GPU, Logs/Crash, Cookies, Histórico, Sessões e Preenchimento Automático), com detecção de navegador aberto.
-- **Modo de Caça (Mirinha)**:
-  - Mirinha flutuante sobre a tela com detecção de janelas, ícones da Área de Trabalho, atalhos `.lnk`, processos e busca manual por caminho.
+* [![Rust][rust-shield]][rust-url]
+* [![.NET 8][dotnet-shield]][dotnet-url]
+* [![Windows][windows-shield]][windows-url]
 
-## Downloads (Windows 64-bit `x64`)
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 
-Acesse a aba **[Releases](../../releases)** para baixar:
+## Começando
 
-- **`D4LETE-v2.1.3-win-x64-Setup.exe`** — Instalador completo para Windows (Menu Iniciar, opção de atalho na Área de Trabalho e desinstalador no Painel de Controle).
-- **`D4LETE-v2.1.3-win-x64-Portable.zip`** — Versão portátil (extraia e execute `D4LETE.exe`, sem instalação).
+### Pré-requisitos
 
-> Ambos os pacotes já incluem as dependências necessárias (self-contained `win-x64`).
+- Windows 10 ou 11 (64-bit `x64`).
+- Privilégios de Administrador (solicitados ao abrir para conseguir editar `HKEY_LOCAL_MACHINE`).
 
-## Compilando do código-fonte
+### Instalação
 
-Pré-requisitos:
-- Rust (`x86_64-pc-windows-gnu` ou MSVC)
-- .NET 8 SDK
-- [Bulk-Crap-Uninstaller](https://github.com/Klocman/Bulk-Crap-Uninstaller) clonado em `./Bulk-Crap-Uninstaller` (referenciado por `D4LETE/BcuBridge/BcuBridge.csproj`)
-- Inno Setup 6 (opcional, para gerar o Setup `.exe` a partir de `D4LETE/installer/D4LETE.iss`)
+Baixe na página de [Releases](https://github.com/Nadizin/D4LETE/releases):
+- **`D4LETE-v2.1.3-win-x64-Setup.exe`** — Instalador tradicional (Menu Iniciar, atalho opcional e desinstalador).
+- **`D4LETE-v2.1.3-win-x64-Portable.zip`** — Versão portátil (extraia e abra `D4LETE.exe`).
 
-```powershell
-# 1. Publicar BcuBridge (x64 self-contained)
-dotnet publish D4LETE\BcuBridge\BcuBridge.csproj -c Release -r win-x64 --self-contained true -o D4LETE\Release\BcuBridge
+Ambos os pacotes já trazem todas as dependências embutidas (`self-contained win-x64`).
 
-# 2. Compilar D4LETE (Rust)
-cd D4LETE-Native
-cargo build --release
-copy target\release\d4lete.exe ..\D4LETE\Release\D4LETE.exe
-```
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 
-## Licença e Créditos
+## Uso
 
-- O motor auxiliar `BcuBridge` utiliza bibliotecas do projeto open-source [Bulk-Crap-Uninstaller](https://github.com/Klocman/Bulk-Crap-Uninstaller) (Apache-2.0 / GPL-3.0).
+1. Abra o `D4LETE.exe` como Administrador.
+2. Escolha um ou mais programas para desinstalar (ou use a **Mirinha** para mirar em uma janela/atalho).
+3. Aguarde a tela **Aguardando Desinstalação** concluir o desinstalador oficial.
+4. Revise as sobras de arquivos e, em seguida, as chaves do Registro no nível desejado (**Seguro**, **Moderado** ou **Avançado**) antes de confirmar.
+
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
+
+## Roadmap
+
+- [x] Espera real pela árvore de processos do desinstalador (NSIS, Inno Setup, Electron, MSI)
+- [x] Remoção em 2 etapas (arquivos primeiro, Registro depois)
+- [x] Tratamento de pastas da Steam (`\steamapps\`) com encerramento da Steam
+- [ ] Adicionar captura de tela da interface ao repositório
+
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
+
+## Licença
+
+Projeto pessoal sem arquivo de licença definido no repositório. Consulte o autor antes de redistribuir.
+
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
+
+## Contato
+
+Daniel (Nadizin) - [GitHub](https://github.com/Nadizin)
+
+Link do Projeto: [https://github.com/Nadizin/D4LETE](https://github.com/Nadizin/D4LETE)
+
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
+
+<!-- MARKDOWN LINKS & IMAGES -->
+[stars-shield]: https://img.shields.io/github/stars/Nadizin/D4LETE.svg?style=for-the-badge
+[stars-url]: https://github.com/Nadizin/D4LETE/stargazers
+[issues-shield]: https://img.shields.io/github/issues/Nadizin/D4LETE.svg?style=for-the-badge
+[issues-url]: https://github.com/Nadizin/D4LETE/issues
+[rust-shield]: https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white
+[rust-url]: https://www.rust-lang.org/
+[dotnet-shield]: https://img.shields.io/badge/.NET%208-512BD4?style=for-the-badge&logo=dotnet&logoColor=white
+[dotnet-url]: https://dotnet.microsoft.com/
+[windows-shield]: https://img.shields.io/badge/Windows%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white
+[windows-url]: https://www.microsoft.com/windows
