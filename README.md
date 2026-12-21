@@ -42,7 +42,7 @@
       </ul>
     </li>
     <li><a href="#uso">Uso</a></li>
-    <li><a href="#roadmap">Roadmap</a></li>
+    <li><a href="#estrutura-do-projeto">Estrutura do Projeto</a></li>
     <li><a href="#licenca">Licença</a></li>
     <li><a href="#contato">Contato</a></li>
   </ol>
@@ -95,12 +95,12 @@ Ambos os pacotes já trazem todas as dependências embutidas (`self-contained wi
 
 <p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 
-## Roadmap
+## Estrutura do Projeto
 
-- [x] Espera real pela árvore de processos do desinstalador (NSIS, Inno Setup, Electron, MSI)
-- [x] Remoção em 2 etapas (arquivos primeiro, Registro depois)
-- [x] Tratamento de pastas da Steam (`\steamapps\`) com encerramento da Steam
-- [ ] Adicionar captura de tela da interface ao repositório
+```text
+├── D4LETE/          # Aplicação principal, ícones e instalador
+└── D4LETE-Native/   # Componentes nativos e ponte auxiliar (.NET 8)
+```
 
 <p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 
