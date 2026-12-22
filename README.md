@@ -50,6 +50,8 @@
 
 ## Sobre o Projeto
 
+[![D4LETE Screenshot][product-screenshot]](https://github.com/Nadizin/D4LETE)
+
 O **D4LETE** é um desinstalador e utilitário de limpeza para Windows (`x64`) com interface em **Obsidian Black & Silver**, construído em **Rust (`eframe`/`egui`)** junto ao motor auxiliar **.NET 8 (`BcuBridge`)**.
 
 Ele reúne em um executável só o que normalmente exige vários programas separados:
@@ -99,7 +101,8 @@ Ambos os pacotes já trazem todas as dependências embutidas (`self-contained wi
 
 ```text
 ├── D4LETE/          # Aplicação principal, ícones e instalador
-└── D4LETE-Native/   # Componentes nativos e ponte auxiliar (.NET 8)
+├── D4LETE-Native/   # Componentes nativos e ponte auxiliar (.NET 8)
+└── assets/          # Capturas de tela do programa
 ```
 
 <p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
@@ -129,3 +132,4 @@ Link do Projeto: [https://github.com/Nadizin/D4LETE](https://github.com/Nadizin/
 [dotnet-url]: https://dotnet.microsoft.com/
 [windows-shield]: https://img.shields.io/badge/Windows%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white
 [windows-url]: https://www.microsoft.com/windows
+[product-screenshot]: assets/screenshot.png
