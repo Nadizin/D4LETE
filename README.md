@@ -16,7 +16,7 @@
   <p align="center">
     Desinstalador nativo e utilitário de limpeza para Windows 64-bit em Rust + .NET 8.
     <br />
-    <a href="https://github.com/Nadizin/D4LETE/releases"><strong>Baixar v2.1.3 »</strong></a>
+    <a href="https://github.com/Nadizin/D4LETE/releases"><strong>Baixar v3.0.0 »</strong></a>
     <br />
     <br />
     <a href="https://github.com/Nadizin/D4LETE/issues/new?labels=bug">Reportar Bug</a>
@@ -81,8 +81,8 @@ Ele reúne em um executável só o que normalmente exige vários programas separ
 ### Instalação
 
 Baixe na página de [Releases](https://github.com/Nadizin/D4LETE/releases):
-- **`D4LETE-v2.1.3-win-x64-Setup.exe`** — Instalador tradicional (Menu Iniciar, atalho opcional e desinstalador).
-- **`D4LETE-v2.1.3-win-x64-Portable.zip`** — Versão portátil (extraia e abra `D4LETE.exe`).
+- **`D4LETE-v3.0.0-win-x64-Setup.exe`** — Instalador tradicional (Menu Iniciar, atalho opcional e desinstalador).
+- **`D4LETE-v3.0.0-win-x64-Portable.zip`** — Versão portátil (extraia e abra `D4LETE.exe`).
 
 Ambos os pacotes já trazem todas as dependências embutidas (`self-contained win-x64`).
 
