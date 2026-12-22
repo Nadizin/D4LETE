@@ -1,14 +1,22 @@
 ﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod enrichment;
 mod hunter;
 mod icons;
+mod state;
 mod theme;
+mod ui_chrome;
 mod ui_cleaner;
 mod ui_hunter;
+mod ui_inspector;
+mod ui_sidebar;
 mod ui_startup;
+mod ui_table;
 mod ui_tools;
+mod ui_treemap;
 mod ui_uninstall;
+mod ui_widgets;
 
 use base64::Engine;
 use bridge::{
@@ -17,18 +25,27 @@ use bridge::{
     UninstallPreflightResponse, WinCleanItem,
 };
 use egui::{
-    pos2, vec2, Align, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Id, Label,
+    pos2, vec2, Align, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Label,
     Layout, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use hunter::{HunterRawKind, HunterTargetInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use state::{
+    build_flat_rows, compile_search, effective_size, force_uninstall_eligible, matches_search,
+    AppMetaStore, AppSourceKind, CertStatus, ColumnVisibility, FlatRow, GroupBy, HistoryEntry,
+    HoverSync, RbulPreset, SidebarFilters, SortKey, TreemapScale, UninstallHistoryStore,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use theme::ThemeMode;
+use ui_inspector::InspectorAction;
+use ui_table::TableAction;
+use ui_treemap::TreemapAction;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,12 +63,25 @@ pub(crate) struct AppConfig {
     pub scan_win_features: bool,
     pub scan_win_updates: bool,
     pub show_hidden_startup: bool,
+    // v3.0 RBU-inspired workstation preferences
+    pub theme_mode: ThemeMode,
+    pub sidebar_width: f32,
+    pub sidebar_collapsed: bool,
+    pub treemap_height: f32,
+    pub treemap_collapsed: bool,
+    pub treemap_scale: TreemapScale,
+    pub treemap_hide_games: bool,
+    pub group_by: GroupBy,
+    pub columns: ColumnVisibility,
+    pub classic_row_tint: bool,
+    pub portable_folders: Vec<String>,
+    pub completion_sound: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            auto_restore_point: false, // Opcional: desativado por padrão
+            auto_restore_point: false,
             default_clean_junk: true,
             default_silent: false,
             show_system_by_default: false,
@@ -63,22 +93,26 @@ impl Default for AppConfig {
             default_clean_mode: JunkCleanMode::Moderado,
             scan_win_features: false,
             scan_win_updates: false,
-            show_hidden_startup: false, // Por padrão: apenas itens do Gerenciador de Tarefas
+            show_hidden_startup: false,
+            theme_mode: ThemeMode::Obsidian,
+            sidebar_width: ui_sidebar::SIDEBAR_WIDTH_DEFAULT,
+            sidebar_collapsed: false,
+            treemap_height: ui_treemap::TREEMAP_DEFAULT_HEIGHT,
+            treemap_collapsed: false,
+            treemap_scale: TreemapScale::Balanced,
+            treemap_hide_games: false,
+            group_by: GroupBy::None,
+            columns: ColumnVisibility::default(),
+            classic_row_tint: false,
+            portable_folders: Vec::new(),
+            completion_sound: true,
         }
     }
 }
 
 impl AppConfig {
     fn config_path() -> PathBuf {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return PathBuf::from(appdata)
-                .join("D4LETE")
-                .join("d4lete_config.json");
-        }
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("d4lete_config.json")))
-            .unwrap_or_else(|| PathBuf::from("d4lete_config.json"))
+        state::d4lete_data_dir().join("d4lete_config.json")
     }
 
     fn legacy_config_path() -> Option<PathBuf> {
@@ -98,11 +132,8 @@ impl AppConfig {
 
     pub(crate) fn save(&self) {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            let _ = state::atomic_write(&path, json.as_bytes());
         }
     }
 }
@@ -156,21 +187,15 @@ fn failed_junk_ids(response: &DeleteJunkResponse) -> HashSet<String> {
         .collect()
 }
 
-/// True when `child` is strictly inside `parent` (case-insensitive, Windows paths).
 fn path_is_child_of(child: &str, parent: &str) -> bool {
-    let child = child
-        .trim_end_matches(['\\', '/'])
-        .to_lowercase();
-    let parent = parent
-        .trim_end_matches(['\\', '/'])
-        .to_lowercase();
+    let child = child.trim_end_matches(['\\', '/']).to_lowercase();
+    let parent = parent.trim_end_matches(['\\', '/']).to_lowercase();
     if parent.is_empty() || child.len() <= parent.len() || !child.starts_with(&parent) {
         return false;
     }
     matches!(child.as_bytes()[parent.len()], b'\\' | b'/')
 }
 
-/// Splits `HKEY...\Key => ValueName` into the key path and whether it is a value.
 fn registry_key_part(name: &str) -> (&str, bool) {
     match name.rsplit_once(" => ") {
         Some((key, _value)) => (key, true),
@@ -178,7 +203,6 @@ fn registry_key_part(name: &str) -> (&str, bool) {
     }
 }
 
-/// Drops the deleted items and anything that lived inside them (subfolders, subkeys).
 fn remove_deleted_junk(modal: &mut UninstallModalState, deleted_ids: &[String]) {
     let deleted: Vec<(String, String)> = modal
         .junk
@@ -220,25 +244,9 @@ pub(crate) enum Section {
     Startup,
     WinCleaner,
     Browsers,
-    Hunter,
+    Hidden,
     Tools,
     Settings,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-pub(crate) enum AppFilter {
-    All,
-    Desktop,
-    Store,
-    Game,
-    Orphans,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-pub(crate) enum SortBy {
-    Name,
-    Size,
-    Date,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -254,7 +262,7 @@ pub(crate) enum StartupFilter {
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum HunterViewMode {
     Reticle,
-    LockedHud,
+    ActionMenu,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -279,7 +287,6 @@ pub(crate) enum JunkCleanMode {
 }
 
 impl JunkCleanMode {
-    /// Confidence levels that the selected mode exposes and pre-selects.
     pub fn matches(self, item: &JunkItem) -> bool {
         match self {
             JunkCleanMode::Seguro => matches!(item.confidence.as_str(), "VeryGood" | "Good"),
@@ -376,6 +383,10 @@ pub(crate) struct UninstallModalState {
 
 pub(crate) enum BgResult {
     AppsLoaded(Result<Vec<AppEntry>, String>),
+    SignaturesBatch(Vec<(String, CertStatus)>),
+    SignaturesDone,
+    SizesBatch(Vec<(String, i64)>),
+    SizesDone,
     StartupLoaded(Result<Vec<StartupEntry>, String>),
     StartupToggled(String, Result<bool, String>),
     StartupDeleted(String, Result<(), String>),
@@ -388,6 +399,8 @@ pub(crate) enum BgResult {
     HunterResolved(String, Result<HunterResolvedTarget, String>),
     HunterFilePicked(String),
     ToolsFolderPicked(String),
+    PortableFolderPicked(String),
+    PresetLoaded(Result<RbulPreset, String>),
     ShortcutDeleted(Result<String, String>),
     RestorePointDone(Result<(), String>),
     WinJunkScanned(Result<Vec<WinCleanItem>, String>),
@@ -418,24 +431,36 @@ pub(crate) struct D4leteApp {
     prog_rx: Receiver<ProgressEvent>,
 
     pub(crate) config: AppConfig,
+    pub(crate) app_meta: AppMetaStore,
+    pub(crate) history: UninstallHistoryStore,
+    pub(crate) history_modal_open: bool,
     is_elevated: bool,
     pub(crate) section: Section,
 
     // Programs state
     pub(crate) apps: Vec<AppEntry>,
+    pub(crate) sources: HashMap<String, AppSourceKind>,
+    pub(crate) certs: HashMap<String, CertStatus>,
+    pub(crate) extra_sizes: HashMap<String, i64>,
+    pub(crate) enriching_signatures: bool,
+    pub(crate) enriching_sizes: bool,
     pub(crate) apps_loading: bool,
     apps_error: Option<String>,
-    include_system: bool,
-    only_quiet: bool,
-    pub(crate) app_filter: AppFilter,
-    app_search: String,
-    sort_by: SortBy,
+    pub(crate) filters: SidebarFilters,
+    sort_key: SortKey,
     sort_asc: bool,
+    pub(crate) collapsed_groups: BTreeSet<String>,
     pub(crate) selected_apps: HashSet<String>,
+    last_selected_id: Option<String>,
+    selected_popover_open: bool,
+    selected_popover_anchor: Option<Rect>,
     focused_app_id: Option<String>,
-    bulk_silent: bool,
-    bulk_clean_junk: bool,
+    scroll_to_app_id: Option<String>,
+    focus_search: bool,
     confirm_delete_reg_id: Option<String>,
+    hover_sync: HoverSync,
+    treemap_cache: ui_treemap::TreemapCache,
+    inspector_draft: ui_inspector::InspectorDraft,
 
     // Startup state
     startup_items: Vec<StartupEntry>,
@@ -462,7 +487,7 @@ pub(crate) struct D4leteApp {
     pub(crate) browser_cleaning: bool,
     pub(crate) browser_last_result: Option<CleanResultSummary>,
 
-    // Hunter Mode state
+    // Hunter Mode state (compact Revo-style floating crosshair + popup menu)
     pub(crate) hunter_active: bool,
     pub(crate) hunter_view: HunterViewMode,
     pub(crate) hunter_dragging: bool,
@@ -474,10 +499,8 @@ pub(crate) struct D4leteApp {
     pub(crate) hunter_manual_path: String,
     saved_window: Option<SavedWindowState>,
 
-    // Tools state
+    // Tools & settings state
     pub(crate) tools_folder_input: String,
-
-    // Settings state
     creating_restore_point: bool,
 
     // Modal & telemetry
@@ -486,7 +509,7 @@ pub(crate) struct D4leteApp {
     toast: Option<(String, bool, Instant)>,
 
     // Icon texture cache
-    app_icon_tex: TextureHandle,
+    pub(crate) brand_icon: Option<TextureHandle>,
     textures: HashMap<String, TextureHandle>,
     failed_icons: HashSet<String>,
     theme_applied: bool,
@@ -497,18 +520,18 @@ pub(crate) struct D4leteApp {
 
 impl D4leteApp {
     fn new(cc: &eframe::CreationContext<'_>, audit_dir: Option<PathBuf>) -> Self {
+        theme::configure_fonts(&cc.egui_ctx);
+        let config = AppConfig::load();
+        theme::apply_theme(&cc.egui_ctx, config.theme_mode);
+
         let (prog_tx, prog_rx) = mpsc::channel();
         let (bg_tx, bg_rx) = mpsc::channel();
         let bridge = BcuBridge::new(prog_tx);
-        let config = AppConfig::load();
         let ico = icons::build_app_icon();
-        let app_icon_tex = cc.egui_ctx.load_texture(
+        let brand_tex = cc.egui_ctx.load_texture(
             "d4lete_brand_icon",
-            ColorImage::from_rgba_unmultiplied(
-                [ico.width as usize, ico.height as usize],
-                &ico.rgba,
-            ),
-            egui::TextureOptions::LINEAR,
+            ColorImage::from_rgba_unmultiplied([ico.width as usize, ico.height as usize], &ico.rgba),
+            TextureOptions::LINEAR,
         );
 
         let audit = audit_dir.map(|out_dir| {
@@ -522,28 +545,41 @@ impl D4leteApp {
             }
         });
 
+        let filters = SidebarFilters::new(config.show_system_by_default);
+
         let mut app = Self {
             bridge,
             bg_tx,
             bg_rx,
             prog_rx,
-            include_system: config.show_system_by_default,
-            only_quiet: false,
-            bulk_silent: config.default_silent,
-            bulk_clean_junk: config.default_clean_junk,
-            config,
+            app_meta: AppMetaStore::load(),
+            history: UninstallHistoryStore::load(),
+            history_modal_open: false,
             is_elevated: hunter::is_elevated(),
             section: Section::Programs,
             apps: Vec::new(),
+            sources: HashMap::new(),
+            certs: HashMap::new(),
+            extra_sizes: HashMap::new(),
+            enriching_signatures: false,
+            enriching_sizes: false,
             apps_loading: false,
             apps_error: None,
-            app_filter: AppFilter::All,
-            app_search: String::new(),
-            sort_by: SortBy::Name,
+            filters,
+            sort_key: SortKey::Name,
             sort_asc: true,
+            collapsed_groups: BTreeSet::new(),
             selected_apps: HashSet::new(),
+            last_selected_id: None,
+            selected_popover_open: false,
+            selected_popover_anchor: None,
             focused_app_id: None,
+            scroll_to_app_id: None,
+            focus_search: false,
             confirm_delete_reg_id: None,
+            hover_sync: HoverSync::default(),
+            treemap_cache: ui_treemap::TreemapCache::default(),
+            inspector_draft: ui_inspector::InspectorDraft::default(),
             startup_items: Vec::new(),
             startup_loading: false,
             startup_error: None,
@@ -556,7 +592,7 @@ impl D4leteApp {
             win_selected: HashSet::new(),
             win_scanning: false,
             win_cleaning: false,
-            win_send_to_recycle: false,
+            win_send_to_recycle: true,
             win_last_result: None,
             browser_items: Vec::new(),
             browser_selected: HashSet::new(),
@@ -578,10 +614,11 @@ impl D4leteApp {
             modal: None,
             progress: None,
             toast: None,
-            app_icon_tex,
+            brand_icon: Some(brand_tex),
             textures: HashMap::new(),
             failed_icons: HashSet::new(),
-            theme_applied: false,
+            theme_applied: true,
+            config,
             audit,
         };
 
@@ -599,9 +636,10 @@ impl D4leteApp {
         self.apps_error = None;
         let bridge = Arc::clone(&self.bridge);
         let tx = self.bg_tx.clone();
-        let inc = self.include_system;
+        let inc = !self.filters.hide_system;
         let win_feat = self.config.scan_win_features;
         let win_upd = self.config.scan_win_updates;
+        let portable_folders = self.config.portable_folders.clone();
         std::thread::spawn(move || {
             let res = bridge
                 .call(
@@ -613,8 +651,87 @@ impl D4leteApp {
                         "scanDrives": false
                     }),
                 )
-                .and_then(|v| serde_json::from_value::<Vec<AppEntry>>(v).map_err(|e| e.to_string()));
+                .and_then(|v| serde_json::from_value::<Vec<AppEntry>>(v).map_err(|e| e.to_string()))
+                .map(|mut list| {
+                    let extras = enrichment::discover_extra_apps(&list, &portable_folders);
+                    list.extend(extras);
+                    list
+                });
             let _ = tx.send(BgResult::AppsLoaded(res));
+        });
+    }
+
+    fn spawn_background_enrichment(&mut self) {
+        // 1. Background Authenticode signature verification
+        let sig_targets: Vec<(String, PathBuf)> = self
+            .apps
+            .iter()
+            .filter(|a| !self.certs.contains_key(&a.id))
+            .filter_map(|a| enrichment::resolve_primary_exe(a).map(|p| (a.id.clone(), p)))
+            .collect();
+        if !sig_targets.is_empty() {
+            self.enriching_signatures = true;
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let mut batch = Vec::with_capacity(12);
+                for (id, path) in sig_targets {
+                    let status = enrichment::verify_authenticode(&path);
+                    batch.push((id, status));
+                    if batch.len() >= 12 {
+                        let _ = tx.send(BgResult::SignaturesBatch(std::mem::take(&mut batch)));
+                    }
+                }
+                if !batch.is_empty() {
+                    let _ = tx.send(BgResult::SignaturesBatch(batch));
+                }
+                let _ = tx.send(BgResult::SignaturesDone);
+            });
+        }
+
+        // 2. Background bounded folder size estimation for apps missing size
+        let size_targets: Vec<(String, String)> = self
+            .apps
+            .iter()
+            .filter(|a| a.estimated_size_bytes <= 0 && !self.extra_sizes.contains_key(&a.id))
+            .filter(|a| !a.install_location.trim().is_empty())
+            .map(|a| (a.id.clone(), a.install_location.clone()))
+            .collect();
+        if !size_targets.is_empty() {
+            self.enriching_sizes = true;
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let mut batch = Vec::with_capacity(12);
+                for (id, loc) in size_targets {
+                    let bytes = enrichment::estimate_dir_size(&loc);
+                    if bytes > 0 {
+                        batch.push((id, bytes));
+                    }
+                    if batch.len() >= 12 {
+                        let _ = tx.send(BgResult::SizesBatch(std::mem::take(&mut batch)));
+                    }
+                }
+                if !batch.is_empty() {
+                    let _ = tx.send(BgResult::SizesBatch(batch));
+                }
+                let _ = tx.send(BgResult::SizesDone);
+            });
+        }
+    }
+
+    fn verify_single_signature(&mut self, app_id: String) {
+        let Some(app) = self.apps.iter().find(|a| a.id == app_id) else {
+            return;
+        };
+        let Some(path) = enrichment::resolve_primary_exe(app) else {
+            self.show_toast("Executável não encontrado para verificar assinatura.", true);
+            return;
+        };
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let status = enrichment::verify_authenticode(&path);
+            let label = status.label().to_string();
+            let _ = tx.send(BgResult::SignaturesBatch(vec![(app_id, status)]));
+            let _ = tx.send(BgResult::Toast(format!("Certificado: {}", label), false));
         });
     }
 
@@ -626,9 +743,7 @@ impl D4leteApp {
         std::thread::spawn(move || {
             let res = bridge
                 .call("list_startup", json!({}))
-                .and_then(|v| {
-                    serde_json::from_value::<Vec<StartupEntry>>(v).map_err(|e| e.to_string())
-                });
+                .and_then(|v| serde_json::from_value::<Vec<StartupEntry>>(v).map_err(|e| e.to_string()));
             let _ = tx.send(BgResult::StartupLoaded(res));
         });
     }
@@ -664,12 +779,12 @@ impl D4leteApp {
             silent,
             clean_junk: true,
             create_restore_point: self.config.auto_restore_point,
-            intelligent_sort: true,
+            intelligent_sort: self.config.intelligent_sort_by_default,
             simulate: false,
             send_to_recycle_bin: self.config.send_to_recycle_bin,
             backup_registry: self.config.backup_registry_by_default,
             auto_kill_processes: self.config.auto_kill_processes,
-            retry_failed_quiet: true,
+            retry_failed_quiet: self.config.retry_failed_quiet,
             concurrent: false,
             ignore_protection: false,
             preflight_loading: true,
@@ -691,6 +806,32 @@ impl D4leteApp {
             error: None,
         });
         self.trigger_preflight_check();
+    }
+
+    pub(crate) fn open_force_uninstall(&mut self, app: AppEntry) {
+        let protected = self.app_meta.is_protected(&app.id);
+        if let Err(reason) = force_uninstall_eligible(&app, protected) {
+            self.show_toast(reason, true);
+            return;
+        }
+        self.open_junk_only_modal(&format!("Remoção Forçada: {}", app.display_name));
+        if let Some(ref mut m) = self.modal {
+            m.backup_registry = true; // Mandatory .reg backup for Force Uninstall
+            m.apps = vec![app.clone()];
+        }
+        if !app.install_location.trim().is_empty() {
+            let folder = app.install_location.clone();
+            let bridge = Arc::clone(&self.bridge);
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let res = bridge
+                    .call("scan_folder_junk", json!({ "folderPath": folder }))
+                    .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()));
+                let _ = tx.send(BgResult::JunkScanned(res));
+            });
+        } else {
+            self.start_junk_scan(vec![app.id]);
+        }
     }
 
     pub(crate) fn open_junk_only_modal(&mut self, title: &str) {
@@ -740,10 +881,7 @@ impl D4leteApp {
         std::thread::spawn(move || {
             let res = bridge
                 .call("check_uninstall_preflight", json!({ "ids": ids }))
-                .and_then(|v| {
-                    serde_json::from_value::<UninstallPreflightResponse>(v)
-                        .map_err(|e| e.to_string())
-                });
+                .and_then(|v| serde_json::from_value::<UninstallPreflightResponse>(v).map_err(|e| e.to_string()));
             let _ = tx.send(BgResult::PreflightLoaded(res));
         });
     }
@@ -779,9 +917,7 @@ impl D4leteApp {
                         "concurrent": concurrent
                     }),
                 )
-                .and_then(|v| {
-                    serde_json::from_value::<UninstallBatchResponse>(v).map_err(|e| e.to_string())
-                });
+                .and_then(|v| serde_json::from_value::<UninstallBatchResponse>(v).map_err(|e| e.to_string()));
             let _ = tx.send(BgResult::UninstallDone(res));
         });
     }
@@ -801,8 +937,6 @@ impl D4leteApp {
         self.start_junk_delete_with(ids, permanent, is_registry, false, false);
     }
 
-    /// Deletes junk with optional preparation for stubborn items: close Steam,
-    /// wait for its handles, and clear read-only attributes before a permanent delete.
     pub(crate) fn start_junk_delete_with(
         &mut self,
         ids: Vec<String>,
@@ -847,7 +981,6 @@ impl D4leteApp {
                 kill_process_by_name("steam.exe");
                 kill_process_by_name("steamwebhelper.exe");
                 kill_process_by_name("gameoverlayui.exe");
-                // Give Steam a moment to release file handles.
                 std::thread::sleep(std::time::Duration::from_millis(1200));
             }
             for path in &paths {
@@ -862,9 +995,7 @@ impl D4leteApp {
                         "backupRegistry": is_registry && backup
                     }),
                 )
-                .and_then(|v| {
-                    serde_json::from_value::<DeleteJunkResponse>(v).map_err(|e| e.to_string())
-                });
+                .and_then(|v| serde_json::from_value::<DeleteJunkResponse>(v).map_err(|e| e.to_string()));
             let _ = tx.send(if is_registry {
                 BgResult::JunkRegistryDeleted(res)
             } else {
@@ -875,10 +1006,7 @@ impl D4leteApp {
 
     pub(crate) fn enter_hunter_mode(&mut self, ctx: &egui::Context) {
         let vp = ctx.input(|i| i.viewport().clone());
-        let cur_size = vp
-            .inner_rect
-            .map(|r| r.size())
-            .unwrap_or(vec2(1220.0, 770.0));
+        let cur_size = vp.inner_rect.map(|r| r.size()).unwrap_or(vec2(1240.0, 780.0));
         let cur_pos = vp.outer_rect.map(|r| r.min);
         let cur_max = vp.maximized.unwrap_or(false);
         self.saved_window = Some(SavedWindowState {
@@ -889,6 +1017,8 @@ impl D4leteApp {
 
         self.hunter_active = true;
         self.hunter_dragging = false;
+        self.hunter_target = None;
+        self.hunter_resolved = None;
         self.switch_hunter_view(ctx, HunterViewMode::Reticle);
     }
 
@@ -897,31 +1027,27 @@ impl D4leteApp {
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
 
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let (px, py) = hunter::get_cursor_pos().unwrap_or((160, 160));
+        let (ax, ay, aw, ah) = hunter::get_monitor_work_area_at(px, py);
+
         match view {
             HunterViewMode::Reticle => {
-                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(120.0, 136.0)));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(128.0, 146.0)));
-                let pos = if let Some((px, py)) = hunter::get_cursor_pos() {
-                    let ppp = ctx.pixels_per_point().max(1.0);
-                    let (ax, ay, aw, ah) = hunter::get_monitor_work_area_at(px, py);
-                    let lx = (px as f32 / ppp - 64.0).clamp(ax + 12.0, ax + aw / ppp - 140.0);
-                    let ly = (py as f32 / ppp - 54.0).clamp(ay + 12.0, ay + ah / ppp - 160.0);
-                    pos2(lx, ly)
-                } else {
-                    pos2(60.0, 60.0)
-                };
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                let sz = vec2(ui_hunter::RETICLE_SIZE, ui_hunter::RETICLE_SIZE);
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(sz));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(sz));
+                let lx = (px as f32 / ppp - sz.x * 0.5).clamp(ax / ppp + 8.0, (ax + aw) / ppp - sz.x - 8.0);
+                let ly = (py as f32 / ppp - sz.y * 0.5).clamp(ay / ppp + 8.0, (ay + ah) / ppp - sz.y - 8.0);
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(lx, ly)));
             }
-            HunterViewMode::LockedHud => {
-                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(380.0, 420.0)));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(420.0, 560.0)));
-                let (px, py) = hunter::get_cursor_pos().unwrap_or((120, 120));
-                let ppp = ctx.pixels_per_point().max(1.0);
-                let (ax, ay, aw, ah) = hunter::get_monitor_work_area_at(px, py);
-                let max_x = (ax / ppp + aw / ppp - 436.0).max(ax / ppp + 12.0);
-                let max_y = (ay / ppp + ah / ppp - 576.0).max(ay / ppp + 12.0);
-                let lx = (px as f32 / ppp - 210.0).clamp(ax / ppp + 12.0, max_x);
-                let ly = (py as f32 / ppp - 80.0).clamp(ay / ppp + 12.0, max_y);
+            HunterViewMode::ActionMenu => {
+                let sz = vec2(ui_hunter::ACTION_MENU_W, ui_hunter::ACTION_MENU_H);
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(240.0, 200.0)));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(sz));
+                let max_x = ((ax + aw) / ppp - sz.x - 10.0).max(ax / ppp + 10.0);
+                let max_y = ((ay + ah) / ppp - sz.y - 10.0).max(ay / ppp + 10.0);
+                let lx = (px as f32 / ppp + 14.0).clamp(ax / ppp + 10.0, max_x);
+                let ly = (py as f32 / ppp - 24.0).clamp(ay / ppp + 10.0, max_y);
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(lx, ly)));
             }
         }
@@ -942,7 +1068,7 @@ impl D4leteApp {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
             }
         } else {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(1220.0, 770.0)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(1240.0, 780.0)));
         }
     }
 
@@ -990,18 +1116,38 @@ impl D4leteApp {
                         Ok(list) => {
                             let valid_ids: HashSet<&str> = list.iter().map(|a| a.id.as_str()).collect();
                             self.selected_apps.retain(|id| valid_ids.contains(id.as_str()));
-                            if self.focused_app_id.is_none()
-                                || !list.iter().any(|a| Some(&a.id) == self.focused_app_id.as_ref())
-                            {
-                                self.focused_app_id = list.first().map(|a| a.id.clone());
+                            if let Some(ref fid) = self.focused_app_id {
+                                if !valid_ids.contains(fid.as_str()) {
+                                    self.focused_app_id = None;
+                                }
                             }
+                            self.sources = enrichment::classify_all(&list);
                             self.apps = list;
+                            if self.audit.is_none() {
+                                self.spawn_background_enrichment();
+                            }
                         }
                         Err(e) => {
                             self.apps_error = Some(e.clone());
                             self.show_toast(format!("Erro ao carregar programas: {}", e), true);
                         }
                     }
+                }
+                BgResult::SignaturesBatch(items) => {
+                    for (id, status) in items {
+                        self.certs.insert(id, status);
+                    }
+                }
+                BgResult::SignaturesDone => {
+                    self.enriching_signatures = false;
+                }
+                BgResult::SizesBatch(items) => {
+                    for (id, bytes) in items {
+                        self.extra_sizes.insert(id, bytes);
+                    }
+                }
+                BgResult::SizesDone => {
+                    self.enriching_sizes = false;
                 }
                 BgResult::StartupLoaded(res) => {
                     self.startup_loading = false;
@@ -1049,9 +1195,35 @@ impl D4leteApp {
                 BgResult::UninstallDone(res) => {
                     self.progress = None;
                     let mut scan_ids = None;
+                    let mut log_entries = Vec::new();
                     if let Some(ref mut modal) = self.modal {
+                        let mode_lbl = if modal.silent { "Silencioso" } else { "Normal" };
                         match res {
                             Ok(batch) => {
+                                if !modal.simulate {
+                                    for item in &batch.results {
+                                        let app_ref = modal.apps.iter().find(|a| a.id == item.id);
+                                        let sz = app_ref
+                                            .map(|a| effective_size(a, &self.extra_sizes))
+                                            .unwrap_or(0);
+                                        let pub_name = app_ref.map(|a| a.publisher.clone()).unwrap_or_default();
+                                        let src_lbl = self
+                                            .sources
+                                            .get(&item.id)
+                                            .map(|s| s.label().to_string())
+                                            .unwrap_or_else(|| "Registro".into());
+                                        log_entries.push(HistoryEntry {
+                                            timestamp: chrono::Local::now().format("%d/%m/%Y %H:%M").to_string(),
+                                            app_name: item.name.clone(),
+                                            publisher: pub_name,
+                                            source: src_lbl,
+                                            size_bytes: sz,
+                                            mode: mode_lbl.to_string(),
+                                            success: item.success,
+                                            junk_deleted: 0,
+                                        });
+                                    }
+                                }
                                 let should_scan = modal.clean_junk
                                     && !modal.simulate
                                     && !batch.succeeded_ids.is_empty();
@@ -1073,6 +1245,12 @@ impl D4leteApp {
                             }
                         }
                     }
+                    for entry in log_entries {
+                        self.history.push(entry);
+                    }
+                    if self.audit.is_none() {
+                        enrichment::notify_completion(self.config.completion_sound);
+                    }
                     if let Some(ids) = scan_ids {
                         self.start_junk_scan(ids);
                     }
@@ -1082,8 +1260,6 @@ impl D4leteApp {
                     if let Some(ref mut modal) = self.modal {
                         match res {
                             Ok(mut items) => {
-                                // Cache file dates once so the table can be sorted/shown without
-                                // touching the disk on every frame.
                                 for item in items.iter_mut() {
                                     if item.kind == "file" || item.kind == "folder" {
                                         item.modified = format_file_modified(&item.name);
@@ -1122,39 +1298,27 @@ impl D4leteApp {
                         let can_advance = match res {
                             Ok(del) => {
                                 let all_failed = failed_junk_ids(&del);
-                                // Some deleters throw after moving the item (for example,
-                                // when the Recycle Bin moved the folder but a child was
-                                // locked). If the path is gone, treat it as removed.
                                 let mut disappeared: HashSet<String> = HashSet::new();
                                 for id in &all_failed {
                                     if let Some(item) = modal.junk.iter().find(|j| &j.id == id) {
-                                        if item.kind != "registry"
-                                            && !std::path::Path::new(&item.name).exists()
-                                        {
+                                        if item.kind != "registry" && !std::path::Path::new(&item.name).exists() {
                                             disappeared.insert(id.clone());
                                         }
                                     }
                                 }
-                                let still_failed: HashSet<String> = all_failed
-                                    .difference(&disappeared)
-                                    .cloned()
-                                    .collect();
+                                let still_failed: HashSet<String> = all_failed.difference(&disappeared).cloned().collect();
                                 let succeeded: Vec<String> = pending
                                     .iter()
                                     .filter(|id| !still_failed.contains(*id))
                                     .cloned()
                                     .collect();
-                                modal.files_deleted_count +=
-                                    del.deleted + disappeared.len() as i32;
+                                modal.files_deleted_count += del.deleted + disappeared.len() as i32;
                                 remove_deleted_junk(modal, &succeeded);
                                 modal.files_failed = del
                                     .failed
                                     .into_iter()
-                                    .filter(|value| {
-                                        let id = value
-                                            .get("id")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("");
+                                    .filter(|v| {
+                                        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
                                         !disappeared.contains(id)
                                     })
                                     .collect();
@@ -1166,8 +1330,7 @@ impl D4leteApp {
                                 false
                             }
                         };
-                        let live: HashSet<String> =
-                            modal.junk.iter().map(|j| j.id.clone()).collect();
+                        let live: HashSet<String> = modal.junk.iter().map(|j| j.id.clone()).collect();
                         modal.selected_junk.retain(|id| live.contains(id));
                         if advance && can_advance {
                             modal.junk_search.clear();
@@ -1203,44 +1366,16 @@ impl D4leteApp {
                                     .collect();
                                 remove_deleted_junk(modal, &succeeded);
                                 if !failed_ids.is_empty() {
-                                    let first_fail = del.failed.first();
-                                    let first_name = first_fail
-                                        .and_then(|v| v.get("name"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("");
-                                    let first_err = first_fail
-                                        .and_then(|v| v.get("error"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("");
                                     modal.error = Some(if elevated {
-                                        if !first_name.is_empty() && !first_err.is_empty() {
-                                            format!(
-                                                "{} chave(s)/valor(es) não puderam ser removidos ({}: {}).",
-                                                failed_ids.len(),
-                                                first_name,
-                                                first_err
-                                            )
-                                        } else if !first_err.is_empty() {
-                                            format!(
-                                                "{} chave(s)/valor(es) não puderam ser removidos: {}",
-                                                failed_ids.len(),
-                                                first_err
-                                            )
-                                        } else {
-                                            format!(
-                                                "{} chave(s)/valor(es) não puderam ser removidos. Eles continuam na lista.",
-                                                failed_ids.len()
-                                            )
-                                        }
+                                        format!("{} chave(s)/valor(es) não puderam ser removidos.", failed_ids.len())
                                     } else {
-                                        "Sem permissão de Administrador para alterar o Registro. Abra o D4LETE como Administrador e tente novamente.".to_string()
+                                        "Sem permissão de Administrador para alterar o Registro.".to_string()
                                     });
                                 }
                             }
                             Err(e) => modal.error = Some(e),
                         }
-                        let live: HashSet<String> =
-                            modal.junk.iter().map(|j| j.id.clone()).collect();
+                        let live: HashSet<String> = modal.junk.iter().map(|j| j.id.clone()).collect();
                         modal.selected_junk.retain(|id| live.contains(id));
                         if finish && failed_ids.is_empty() {
                             modal.stage = UninstallStage::Done;
@@ -1256,7 +1391,7 @@ impl D4leteApp {
                             self.apps.retain(|a| a.id != id);
                             self.selected_apps.remove(&id);
                             if self.focused_app_id.as_deref() == Some(&id) {
-                                self.focused_app_id = self.apps.first().map(|a| a.id.clone());
+                                self.focused_app_id = None;
                             }
                             self.show_toast("Entrada removida do Registro.", false);
                         }
@@ -1267,7 +1402,26 @@ impl D4leteApp {
                     if key == self.hunter_last_query_key {
                         self.hunter_resolving = false;
                         match res {
-                            Ok(resolved) => self.hunter_resolved = Some(resolved),
+                            Ok(resolved) => {
+                                // If we're on the main window (drag-drop / file picker), jump straight to the app!
+                                if !self.hunter_active {
+                                    if let Some(ref matched) = resolved.matched_app {
+                                        self.focused_app_id = Some(matched.id.clone());
+                                        self.scroll_to_app_id = Some(matched.id.clone());
+                                        self.section = Section::Programs;
+                                        self.show_toast(format!("Encontrado: {}", matched.display_name), false);
+                                    } else if resolved.can_clean_folder && !resolved.install_dir.is_empty() {
+                                        self.tools_folder_input = resolved.install_dir.clone();
+                                        self.trigger_folder_junk_scan(resolved.install_dir.clone());
+                                    } else {
+                                        self.show_toast(
+                                            format!("Alvo identificado ({}) sem instalador registrado.", resolved.display_title),
+                                            false,
+                                        );
+                                    }
+                                }
+                                self.hunter_resolved = Some(resolved);
+                            }
                             Err(e) => {
                                 self.hunter_resolved = None;
                                 self.show_toast(e, true);
@@ -1282,6 +1436,35 @@ impl D4leteApp {
                     self.tools_folder_input = p.clone();
                     self.trigger_folder_junk_scan(p);
                 }
+                BgResult::PortableFolderPicked(p) => {
+                    if !self.config.portable_folders.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                        self.config.portable_folders.push(p);
+                        self.config.save();
+                        self.refresh_apps();
+                        self.show_toast("Pasta portátil adicionada. Atualizando lista...", false);
+                    }
+                }
+                BgResult::PresetLoaded(res) => match res {
+                    Ok(preset) => {
+                        let (ids, missing) = preset.resolve_ids(&self.apps);
+                        self.selected_apps.clear();
+                        for id in &ids {
+                            self.selected_apps.insert(id.clone());
+                        }
+                        self.section = Section::Programs;
+                        self.selected_popover_open = !ids.is_empty();
+                        self.show_toast(
+                            format!(
+                                "Preset '{}' carregado: {} encontrado(s), {} ausente(s).",
+                                preset.name,
+                                ids.len(),
+                                missing
+                            ),
+                            false,
+                        );
+                    }
+                    Err(e) => self.show_toast(e, true),
+                },
                 BgResult::ShortcutDeleted(res) => match res {
                     Ok(path) => {
                         self.show_toast("Atalho enviado para a Lixeira.", false);
@@ -1296,9 +1479,7 @@ impl D4leteApp {
                 BgResult::RestorePointDone(res) => {
                     self.creating_restore_point = false;
                     match res {
-                        Ok(()) => {
-                            self.show_toast("Ponto de restauração criado com sucesso!", false)
-                        }
+                        Ok(()) => self.show_toast("Ponto de restauração criado com sucesso!", false),
                         Err(e) => self.show_toast(e, true),
                     }
                 }
@@ -1322,14 +1503,11 @@ impl D4leteApp {
                     self.progress = None;
                     match res {
                         Ok(summary) => {
-                            self.win_last_result = Some(summary.clone());
                             self.show_toast(
-                                format!(
-                                    "Windows limpo: {} liberado(s)!",
-                                    theme::format_bytes(summary.freed_bytes)
-                                ),
+                                format!("Limpeza concluída: {} liberados.", theme::format_bytes(summary.freed_bytes)),
                                 false,
                             );
+                            self.win_last_result = Some(summary);
                             self.start_win_scan();
                         }
                         Err(e) => self.show_toast(format!("Erro ao limpar Windows: {}", e), true),
@@ -1339,18 +1517,18 @@ impl D4leteApp {
                     self.browser_scanning = false;
                     self.progress = None;
                     match res {
-                        Ok(items) => {
-                            self.browser_selected = items
-                                .iter()
-                                .flat_map(|b| b.categories.iter())
-                                .filter(|c| c.default_checked)
-                                .map(|c| c.id.clone())
-                                .collect();
-                            self.browser_items = items;
+                        Ok(list) => {
+                            self.browser_selected.clear();
+                            for b in &list {
+                                for c in &b.categories {
+                                    if c.default_checked {
+                                        self.browser_selected.insert(c.id.clone());
+                                    }
+                                }
+                            }
+                            self.browser_items = list;
                         }
-                        Err(e) => {
-                            self.show_toast(format!("Erro ao analisar navegadores: {}", e), true)
-                        }
+                        Err(e) => self.show_toast(format!("Erro ao analisar navegadores: {}", e), true),
                     }
                 }
                 BgResult::BrowsersCleaned(res) => {
@@ -1358,2093 +1536,128 @@ impl D4leteApp {
                     self.progress = None;
                     match res {
                         Ok(summary) => {
-                            self.browser_last_result = Some(summary.clone());
                             self.show_toast(
-                                format!(
-                                    "Navegadores limpos: {} liberado(s)!",
-                                    theme::format_bytes(summary.freed_bytes)
-                                ),
+                                format!("Navegadores limpos: {} liberados.", theme::format_bytes(summary.freed_bytes)),
                                 false,
                             );
+                            self.browser_last_result = Some(summary);
                             self.start_browser_scan();
                         }
-                        Err(e) => {
-                            self.show_toast(format!("Erro ao limpar navegadores: {}", e), true)
-                        }
+                        Err(e) => self.show_toast(format!("Erro ao limpar navegadores: {}", e), true),
                     }
                 }
-                BgResult::Toast(m, err) => self.show_toast(m, err),
+                BgResult::Toast(msg, is_err) => self.show_toast(msg, is_err),
             }
         }
     }
 
-    fn filtered_apps(&self) -> Vec<AppEntry> {
-        let q = self.app_search.trim().to_lowercase();
-        let mut filtered: Vec<AppEntry> = self
+    fn compute_filtered_indices(&self, show_hidden_tab: bool) -> (Vec<usize>, bool) {
+        let (re, regex_invalid) = compile_search(&self.filters.query, self.filters.mode);
+
+        let mut indices: Vec<usize> = self
             .apps
             .iter()
-            .filter(|a| {
-                let cat_ok = match self.app_filter {
-                    AppFilter::All => true,
-                    AppFilter::Desktop => a.category == "desktop" || a.category == "game",
-                    AppFilter::Store => a.category == "store",
-                    AppFilter::Game => a.category == "game",
-                    AppFilter::Orphans => a.is_orphaned || !a.is_valid,
-                };
-                if !cat_ok {
+            .enumerate()
+            .filter(|(_, a)| {
+                if self.app_meta.is_hidden(&a.id) != show_hidden_tab {
                     return false;
                 }
-                if self.only_quiet && !a.quiet_possible {
+                if !show_hidden_tab {
+                    if self.filters.hide_system && a.is_system_component {
+                        return false;
+                    }
+                    let src = self.sources.get(&a.id).copied().unwrap_or(AppSourceKind::Registry);
+                    if !self.filters.show_store && src == AppSourceKind::Store {
+                        return false;
+                    }
+                    if !self.filters.show_orphaned && (a.is_orphaned || !a.is_valid) {
+                        return false;
+                    }
+                    if self.filters.only_invalid && a.is_valid && !a.is_orphaned {
+                        return false;
+                    }
+                    if self.filters.only_unsigned && !matches!(self.certs.get(&a.id), Some(CertStatus::Unsigned)) {
+                        return false;
+                    }
+                    if self.filters.only_protected && !self.app_meta.is_protected(&a.id) {
+                        return false;
+                    }
+                    if self.filters.only_quiet && !a.quiet_possible {
+                        return false;
+                    }
+                    if self.filters.only_selected && !self.selected_apps.contains(&a.id) {
+                        return false;
+                    }
+                    if !self.filters.active_tags.is_empty()
+                        && !self.filters.active_tags.iter().any(|t| self.app_meta.has_tag(&a.id, *t))
+                    {
+                        return false;
+                    }
+                    if !self.filters.active_sources.is_empty() && !self.filters.active_sources.contains(&src) {
+                        return false;
+                    }
+                }
+                if self.filters.mode == state::SearchMode::Regex && regex_invalid {
                     return false;
                 }
-                if q.is_empty() {
-                    return true;
-                }
-                a.display_name.to_lowercase().contains(&q)
-                    || a.publisher.to_lowercase().contains(&q)
-                    || a.uninstaller_kind.to_lowercase().contains(&q)
-                    || a.install_location.to_lowercase().contains(&q)
+                matches_search(
+                    a,
+                    &self.filters.query,
+                    self.filters.field,
+                    self.filters.mode,
+                    self.filters.invert,
+                    re.as_ref(),
+                )
             })
-            .cloned()
+            .map(|(i, _)| i)
             .collect();
 
-        filtered.sort_by(|a, b| {
-            let ord = match self.sort_by {
-                SortBy::Name => a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()),
-                SortBy::Size => a.estimated_size_bytes.cmp(&b.estimated_size_bytes),
-                SortBy::Date => a.install_date.cmp(&b.install_date),
+        let sort_key = self.sort_key;
+        let sort_asc = self.sort_asc;
+        indices.sort_by(|&ai, &bi| {
+            let a = &self.apps[ai];
+            let b = &self.apps[bi];
+            let ord = match sort_key {
+                SortKey::Name => a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()),
+                SortKey::Publisher => a.publisher.to_lowercase().cmp(&b.publisher.to_lowercase()),
+                SortKey::Version => a.version.cmp(&b.version),
+                SortKey::Size => effective_size(a, &self.extra_sizes).cmp(&effective_size(b, &self.extra_sizes)),
+                SortKey::InstallDate => a.install_date.as_deref().unwrap_or("").cmp(b.install_date.as_deref().unwrap_or("")),
+                SortKey::Source => {
+                    let sa = self.sources.get(&a.id).map(|s| s.label()).unwrap_or("");
+                    let sb = self.sources.get(&b.id).map(|s| s.label()).unwrap_or("");
+                    sa.cmp(sb)
+                }
+                SortKey::Certificate => {
+                    let ca = self.certs.get(&a.id).map(|c| c.sort_rank()).unwrap_or(1);
+                    let cb = self.certs.get(&b.id).map(|c| c.sort_rank()).unwrap_or(1);
+                    ca.cmp(&cb)
+                }
+                SortKey::Quiet => a.quiet_possible.cmp(&b.quiet_possible),
+                SortKey::Boot => a.startup_count.cmp(&b.startup_count),
             };
-            if self.sort_asc {
-                ord
-            } else {
-                ord.reverse()
-            }
+            if sort_asc { ord } else { ord.reverse() }
         });
-        filtered
+
+        (indices, regex_invalid)
     }
 
     pub(crate) fn stat_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) {
-        let (rect, _) = ui.allocate_exact_size(vec2(width, 72.0), Sense::hover());
+        let t = theme::tokens(ui);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 66.0), Sense::hover());
         if ui.is_rect_visible(rect) {
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(11),
-                theme::BG_PANEL,
-                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
-                StrokeKind::Inside,
-            );
-            let inner = rect.shrink2(vec2(13.0, 9.0));
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(inner)
-                    .layout(Layout::top_down(Align::Min)),
-            );
+            ui.painter().rect(rect, CornerRadius::same(8), t.surface, Stroke::new(1.0, t.border), StrokeKind::Inside);
+            let inner = rect.shrink2(vec2(12.0, 8.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
             child.spacing_mut().item_spacing.y = 2.0;
-            child.add(
-                Label::new(
-                    RichText::new(title)
-                        .font(FontId::monospace(9.5))
-                        .color(theme::TEXT_MUTED),
-                )
-                .truncate(),
-            );
-            child.add(
-                Label::new(
-                    RichText::new(value)
-                        .size(18.5)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .truncate(),
-            );
-            child.add(
-                Label::new(RichText::new(sub).size(10.5).color(theme::TEXT_SILVER)).truncate(),
-            );
+            child.add(Label::new(RichText::new(title).font(FontId::new(9.5, theme::semibold_family())).color(t.text_faint)).truncate());
+            child.add(Label::new(RichText::new(value).font(FontId::new(17.5, theme::semibold_family())).color(t.text)).truncate());
+            child.add(Label::new(RichText::new(sub).size(10.5).color(t.text_muted)).truncate());
         }
     }
 
-    pub(crate) fn search_box(
-        ui: &mut egui::Ui,
-        id_salt: &str,
-        text: &mut String,
-        width: f32,
-        hint: &str,
-    ) {
-        Frame::NONE
-            .fill(Color32::from_rgb(16, 16, 21))
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(9, 5))
-            .show(ui, |ui| {
-                ui.set_width(width);
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                    icons::draw_search(ui.painter(), icon_rect, theme::TEXT_MUTED);
-
-                    let clear_space = if text.is_empty() { 0.0 } else { 20.0 };
-                    let edit_w = (ui.available_width() - clear_space).max(50.0);
-                    ui.add(
-                        egui::TextEdit::singleline(text)
-                            .id_salt(id_salt)
-                            .frame(false)
-                            .desired_width(edit_w)
-                            .hint_text(RichText::new(hint).size(12.0).color(theme::TEXT_MUTED)),
-                    );
-
-                    if !text.is_empty() {
-                        let (x_rect, x_resp) =
-                            ui.allocate_exact_size(vec2(15.0, 15.0), Sense::click());
-                        let x_resp = x_resp.on_hover_cursor(CursorIcon::PointingHand);
-                        let col = if x_resp.hovered() {
-                            Color32::WHITE
-                        } else {
-                            theme::TEXT_MUTED
-                        };
-                        icons::draw_close_x(ui.painter(), x_rect, col);
-                        if x_resp.clicked() {
-                            text.clear();
-                        }
-                    }
-                });
-            });
-    }
-
-    fn render_storage_map(&mut self, ui: &mut egui::Ui, filtered: &[AppEntry]) {
-        let mut ranked: Vec<&AppEntry> = filtered
-            .iter()
-            .filter(|a| a.estimated_size_bytes > 0)
-            .collect();
-        if ranked.is_empty() {
-            return;
-        }
-        ranked.sort_by(|a, b| b.estimated_size_bytes.cmp(&a.estimated_size_bytes));
-        let total_filtered_bytes: i64 = ranked.iter().map(|a| a.estimated_size_bytes).sum();
-        if total_filtered_bytes <= 0 {
-            return;
-        }
-
-        let palette = [
-            Color32::from_rgb(235, 235, 244),
-            Color32::from_rgb(52, 211, 153),
-            Color32::from_rgb(96, 165, 250),
-            Color32::from_rgb(251, 191, 36),
-            Color32::from_rgb(167, 139, 250),
-            Color32::from_rgb(148, 163, 184),
-            Color32::from_rgb(100, 116, 139),
-        ];
-
-        let top_n: Vec<&AppEntry> = ranked.iter().copied().take(6).collect();
-        let top_sum: i64 = top_n.iter().map(|a| a.estimated_size_bytes).sum();
-        let rest_bytes = (total_filtered_bytes - top_sum).max(0);
-
-        let mut clicked_id: Option<String> = None;
-
-        Frame::NONE
-            .fill(theme::BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("MAPA DE ESPAÇO — MAIORES PROGRAMAS")
-                                .font(FontId::monospace(9.5))
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{} visíveis", theme::format_bytes(total_filtered_bytes)))
-                                    .font(FontId::monospace(10.0))
-                                    .color(theme::TEXT_SILVER),
-                            );
-                        });
-                    });
-                    ui.add_space(4.0);
-
-                    let bar_w = ui.available_width();
-                    let (bar_rect, _) = ui.allocate_exact_size(vec2(bar_w, 12.0), Sense::hover());
-                    ui.painter().rect_filled(bar_rect, CornerRadius::same(4), theme::BG_OBSIDIAN);
-
-                    let mut cur_x = bar_rect.left();
-                    for (i, app) in top_n.iter().enumerate() {
-                        let frac = (app.estimated_size_bytes as f32 / total_filtered_bytes as f32).max(0.012);
-                        let seg_w = (bar_w * frac).min(bar_rect.right() - cur_x);
-                        if seg_w < 2.0 {
-                            continue;
-                        }
-                        let seg_rect = Rect::from_min_size(
-                            pos2(cur_x, bar_rect.top()),
-                            vec2((seg_w - 1.5).max(2.0), 12.0),
-                        );
-                        let seg_resp = ui
-                            .interact(seg_rect, ui.id().with(("treemap_seg", &app.id)), Sense::click())
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(format!(
-                                "{}\n{} ({:.1}%)\nClique para inspecionar",
-                                app.display_name,
-                                theme::format_bytes(app.estimated_size_bytes),
-                                (app.estimated_size_bytes as f64 / total_filtered_bytes as f64) * 100.0
-                            ));
-                        let col = palette[i % palette.len()];
-                        ui.painter().rect_filled(seg_rect, CornerRadius::same(2), col);
-                        if seg_resp.clicked() {
-                            clicked_id = Some(app.id.clone());
-                        }
-                        cur_x += seg_w;
-                    }
-
-                    if rest_bytes > 0 && cur_x < bar_rect.right() - 2.0 {
-                        let rem_rect = Rect::from_min_max(
-                            pos2(cur_x, bar_rect.top()),
-                            bar_rect.max,
-                        );
-                        ui.painter().rect_filled(
-                            rem_rect,
-                            CornerRadius::same(2),
-                            Color32::from_rgb(44, 44, 56),
-                        );
-                    }
-
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        for (i, app) in top_n.iter().take(4).enumerate() {
-                            let col = palette[i % palette.len()];
-                            let (dot, _) = ui.allocate_exact_size(vec2(7.0, 12.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 3.2, col);
-                            let short_name: String = app.display_name.chars().take(18).collect();
-                            let lbl_resp = ui
-                                .add(
-                                    Label::new(
-                                        RichText::new(format!(
-                                            "{} ({})",
-                                            short_name,
-                                            theme::format_bytes(app.estimated_size_bytes)
-                                        ))
-                                        .size(10.0)
-                                        .color(theme::TEXT_SILVER),
-                                    )
-                                    .sense(Sense::click()),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand);
-                            if lbl_resp.clicked() {
-                                clicked_id = Some(app.id.clone());
-                            }
-                        }
-                    });
-                });
-            });
-
-        if let Some(id) = clicked_id {
-            self.focused_app_id = Some(id);
-        }
-    }
-
-    fn render_titlebar(&mut self, ctx: &egui::Context) {
-        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-
-        egui::TopBottomPanel::top("titlebar")
-            .exact_height(46.0)
-            .frame(
-                Frame::NONE
-                    .fill(theme::BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(14, 0)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let brand_resp = ui
-                        .horizontal(|ui| {
-                            ui.image((self.app_icon_tex.id(), vec2(26.0, 26.0)));
-
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new("D4LETE")
-                                    .font(FontId::monospace(14.0))
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-
-                            if self.is_elevated {
-                                ui.add_space(6.0);
-                                Frame::NONE
-                                    .fill(Color32::from_rgba_unmultiplied(52, 211, 153, 22))
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        Color32::from_rgba_unmultiplied(52, 211, 153, 70),
-                                    ))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(7, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("ADMIN")
-                                                .font(FontId::monospace(9.5))
-                                                .strong()
-                                                .color(theme::ACCENT_EMERALD),
-                                        );
-                                    });
-                            }
-                        })
-                        .response
-                        .interact(Sense::click_and_drag());
-
-                    if brand_resp.drag_started() {
-                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-
-                        if theme::icon_button(ui, vec2(32.0, 28.0), true, |p, r, c| {
-                            icons::draw_close_x(p, r, c);
-                        })
-                        .on_hover_text("Fechar")
-                        .clicked()
-                        {
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
-                        }
-
-                        if theme::icon_button(ui, vec2(32.0, 28.0), false, |p, r, c| {
-                            icons::draw_maximize(p, r, c, is_max);
-                        })
-                        .on_hover_text(if is_max { "Restaurar" } else { "Maximizar" })
-                        .clicked()
-                        {
-                            ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
-                        }
-
-                        if theme::icon_button(ui, vec2(32.0, 28.0), false, |p, r, c| {
-                            icons::draw_minimize(p, r, c);
-                        })
-                        .on_hover_text("Minimizar")
-                        .clicked()
-                        {
-                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                        }
-
-                        ui.add_space(6.0);
-
-                        let (h_rect, h_resp) =
-                            ui.allocate_exact_size(vec2(130.0, 30.0), Sense::click());
-                        let h_resp = h_resp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Ativa a mirinha flutuante para identificar e desinstalar qualquer app ou atalho na tela.");
-                        if ui.is_rect_visible(h_rect) {
-                            let bg = if h_resp.hovered() {
-                                Color32::from_rgb(32, 32, 42)
-                            } else {
-                                Color32::from_rgb(20, 20, 26)
-                            };
-                            let border = if h_resp.hovered() {
-                                Color32::WHITE
-                            } else {
-                                theme::BORDER_STRONG
-                            };
-                            ui.painter().rect(
-                                h_rect,
-                                CornerRadius::same(8),
-                                bg,
-                                Stroke::new(1.0_f32, border),
-                                StrokeKind::Inside,
-                            );
-                            let ic_rect = Rect::from_center_size(
-                                pos2(h_rect.left() + 17.0, h_rect.center().y),
-                                vec2(14.0, 14.0),
-                            );
-                            icons::draw_crosshair(ui.painter(), ic_rect, Color32::WHITE);
-                            ui.painter().text(
-                                pos2(h_rect.left() + 30.0, h_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                "Modo de Caça",
-                                FontId::proportional(12.0),
-                                Color32::WHITE,
-                            );
-                        }
-                        if h_resp.clicked() {
-                            self.enter_hunter_mode(ctx);
-                        }
-
-                        let rem = ui.available_rect_before_wrap();
-                        if rem.width() > 8.0 {
-                            let drag_resp = ui.interact(
-                                rem,
-                                ui.id().with("titlebar_middle_drag"),
-                                Sense::click_and_drag(),
-                            );
-                            if drag_resp.double_clicked() {
-                                ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
-                            } else if drag_resp.drag_started() {
-                                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                            }
-                        }
-                    });
-                });
-            });
-    }
-
-    fn render_sidebar(&mut self, ctx: &egui::Context) {
-        let sidebar_w = if ctx.screen_rect().width() < 1080.0 {
-            204.0
-        } else {
-            220.0
-        };
-        egui::SidePanel::left("sidebar")
-            .exact_width(sidebar_w)
-            .resizable(false)
-            .frame(
-                Frame::NONE
-                    .fill(theme::BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .inner_margin(Margin::same(14)),
-            )
-            .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("NAVEGAÇÃO")
-                            .font(FontId::monospace(9.5))
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.add_space(6.0);
-
-                    let active_startups = self
-                        .startup_items
-                        .iter()
-                        .filter(|i| (self.config.show_hidden_startup || i.in_task_manager) && !i.disabled)
-                        .count();
-                    let orphan_cnt = self
-                        .apps
-                        .iter()
-                        .filter(|a| a.is_orphaned || !a.is_valid)
-                        .count();
-
-                    let nav = [
-                        (Section::Programs, "Programas", Some(self.apps.len())),
-                        (Section::Startup, "Inicialização", Some(active_startups)),
-                        (Section::WinCleaner, "Limpar Windows", None),
-                        (Section::Browsers, "Navegadores", None),
-                        (Section::Hunter, "Modo de Caça", None),
-                        (Section::Tools, "Ferramentas", None),
-                        (Section::Settings, "Configurações", None),
-                    ];
-
-                    for (sec, label, count) in nav {
-                        let active = self.section == sec;
-                        let (rect, resp) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), 38.0),
-                            Sense::click(),
-                        );
-                        let nav_tip = match sec {
-                            Section::Programs => "Lista todos os aplicativos instalados para desinstalação e limpeza.",
-                            Section::Startup => "Gerencia programas, tarefas e serviços que iniciam com o Windows.",
-                            Section::WinCleaner => "Limpa arquivos temporários, caches, logs e Lixeira do Windows.",
-                            Section::Browsers => "Limpa cache, cookies, histórico e sessões dos navegadores instalados.",
-                            Section::Hunter => "Identifica programas por janela, atalho (.lnk) ou caminho manual.",
-                            Section::Tools => "Atalhos para utilitários do sistema, restauração e backups.",
-                            Section::Settings => "Preferências de visibilidade, segurança e comportamento padrão.",
-                        };
-                        let resp = resp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(nav_tip);
-
-                        if ui.is_rect_visible(rect) {
-                            let fill = if active {
-                                Color32::from_rgb(28, 28, 36)
-                            } else if resp.hovered() {
-                                Color32::from_rgb(19, 19, 25)
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let stroke = if active {
-                                Stroke::new(1.0_f32, theme::BORDER_STRONG)
-                            } else {
-                                Stroke::NONE
-                            };
-                            ui.painter().rect(
-                                rect,
-                                CornerRadius::same(9),
-                                fill,
-                                stroke,
-                                StrokeKind::Inside,
-                            );
-
-                            let fg = if active || resp.hovered() {
-                                Color32::WHITE
-                            } else {
-                                theme::TEXT_SILVER
-                            };
-
-                            let icon_rect = Rect::from_center_size(
-                                pos2(rect.left() + 20.0, rect.center().y),
-                                vec2(15.0, 15.0),
-                            );
-                            match sec {
-                                Section::Programs => icons::draw_grid(ui.painter(), icon_rect, fg),
-                                Section::Startup => icons::draw_bolt(ui.painter(), icon_rect, fg),
-                                Section::WinCleaner => {
-                                    icons::draw_spark(ui.painter(), icon_rect, fg)
-                                }
-                                Section::Browsers => icons::draw_globe(ui.painter(), icon_rect, fg),
-                                Section::Hunter => icons::draw_crosshair(ui.painter(), icon_rect, fg),
-                                Section::Tools => icons::draw_wrench(ui.painter(), icon_rect, fg),
-                                Section::Settings => icons::draw_sliders(ui.painter(), icon_rect, fg),
-                            }
-
-                            ui.painter().text(
-                                pos2(rect.left() + 36.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                label,
-                                FontId::proportional(13.0),
-                                fg,
-                            );
-
-                            if let Some(c) = count {
-                                let c_str = c.to_string();
-                                let pill_w = (c_str.len() as f32 * 7.0 + 12.0).max(24.0);
-                                let pill_rect = Rect::from_center_size(
-                                    pos2(rect.right() - 10.0 - pill_w * 0.5, rect.center().y),
-                                    vec2(pill_w, 19.0),
-                                );
-                                ui.painter().rect_filled(
-                                    pill_rect,
-                                    CornerRadius::same(6),
-                                    if active {
-                                        Color32::from_rgb(48, 48, 58)
-                                    } else {
-                                        theme::BG_CARD
-                                    },
-                                );
-                                ui.painter().text(
-                                    pill_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    c_str,
-                                    FontId::monospace(10.0),
-                                    if active { Color32::WHITE } else { theme::TEXT_MUTED },
-                                );
-                            }
-                        }
-
-                        if resp.clicked() {
-                            self.section = sec;
-                            if sec == Section::WinCleaner
-                                && self.win_items.is_empty()
-                                && !self.win_scanning
-                            {
-                                self.start_win_scan();
-                            } else if sec == Section::Browsers
-                                && self.browser_items.is_empty()
-                                && !self.browser_scanning
-                            {
-                                self.start_browser_scan();
-                            }
-                        }
-                        ui.add_space(2.0);
-                    }
-
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("RESUMO DO SISTEMA")
-                            .font(FontId::monospace(9.5))
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.add_space(6.0);
-
-                    let total_size: i64 = self.apps.iter().map(|a| a.estimated_size_bytes.max(0)).sum();
-                    let quiet_count = self.apps.iter().filter(|a| a.quiet_possible).count();
-
-                    Frame::NONE
-                        .fill(theme::BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new("Espaço ocupado")
-                                        .size(11.0)
-                                        .color(theme::TEXT_MUTED),
-                                );
-                                ui.label(
-                                    RichText::new(theme::format_bytes(total_size))
-                                        .font(FontId::monospace(14.5))
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
-                                ui.add_space(7.0);
-                                ui.separator();
-                                ui.add_space(7.0);
-
-                                let kv = [
-                                    ("Modo silencioso", format!("{} apps", quiet_count), theme::TEXT_SILVER),
-                                    (
-                                        "Órfãos / inválidos",
-                                        orphan_cnt.to_string(),
-                                        if orphan_cnt > 0 { theme::ACCENT_AMBER } else { theme::TEXT_MUTED },
-                                    ),
-                                    (
-                                        "Backup Registro",
-                                        if self.config.backup_registry_by_default { "ON" } else { "OFF" }.into(),
-                                        if self.config.backup_registry_by_default {
-                                            theme::ACCENT_EMERALD
-                                        } else {
-                                            theme::TEXT_MUTED
-                                        },
-                                    ),
-                                    (
-                                        "Restauração auto",
-                                        if self.config.auto_restore_point { "ON" } else { "OFF" }.into(),
-                                        if self.config.auto_restore_point {
-                                            theme::ACCENT_EMERALD
-                                        } else {
-                                            theme::TEXT_MUTED
-                                        },
-                                    ),
-                                ];
-
-                                for (k, v, c) in kv {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(k).size(10.8).color(theme::TEXT_MUTED));
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(v)
-                                                    .font(FontId::monospace(10.5))
-                                                    .color(c),
-                                            );
-                                        });
-                                    });
-                                    ui.add_space(3.0);
-                                }
-                            });
-                        });
-                });
-
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    Frame::NONE
-                        .fill(theme::BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(9))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("D4LETE")
-                                        .font(FontId::monospace(11.0))
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
-                                ui.label(
-                                    RichText::new("v2.1.3")
-                                        .font(FontId::monospace(10.0))
-                                        .color(theme::TEXT_MUTED),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                                    ui.painter().circle_filled(r.center(), 3.2, theme::ACCENT_EMERALD);
-                                });
-                            });
-                        });
-                });
-            });
-    }
-
-    fn render_bulk_bar(&mut self, ctx: &egui::Context) {
-        if self.section != Section::Programs || self.selected_apps.is_empty() {
-            return;
-        }
-
-        egui::TopBottomPanel::bottom("programs_bulk_bar")
-            .exact_height(54.0)
-            .frame(
-                Frame::NONE
-                    .fill(Color32::from_rgb(13, 13, 17))
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                    .inner_margin(Margin::symmetric(16, 0)),
-            )
-            .show(ctx, |ui| {
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let cnt_str = self.selected_apps.len().to_string();
-                    let pill_w = (cnt_str.len() as f32 * 8.0 + 16.0).max(26.0);
-                    let (pill_rect, _) = ui.allocate_exact_size(vec2(pill_w, 23.0), Sense::hover());
-                    ui.painter().rect_filled(pill_rect, CornerRadius::same(6), theme::ACCENT_WHITE);
-                    ui.painter().text(
-                        pill_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        cnt_str,
-                        FontId::monospace(11.5),
-                        theme::BG_OBSIDIAN,
-                    );
-
-                    ui.label(
-                        RichText::new("selecionado(s)")
-                            .size(12.5)
-                            .strong()
-                            .color(Color32::WHITE),
-                    );
-
-                    ui.add_space(6.0);
-                    let (sep_r, _) = ui.allocate_exact_size(vec2(1.0, 20.0), Sense::hover());
-                    ui.painter().line_segment(
-                        [sep_r.center_top(), sep_r.center_bottom()],
-                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
-                    );
-                    ui.add_space(6.0);
-
-                    theme::labeled_checkbox_tip(
-                        ui,
-                        &mut self.bulk_silent,
-                        "Silencioso",
-                        "Executa os desinstaladores em modo silencioso (sem janelas) quando houver suporte.",
-                    );
-                    ui.add_space(6.0);
-                    theme::labeled_checkbox_tip(
-                        ui,
-                        &mut self.bulk_clean_junk,
-                        "Limpar Sobras",
-                        "Varre arquivos e registros residuais após desinstalar os itens selecionados.",
-                    );
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let count = self.selected_apps.len();
-                        if theme::primary_button(ui, &format!("Desinstalar ({})", count))
-                            .on_hover_text("Abre a fila de desinstalação para todos os programas marcados.")
-                            .clicked()
-                        {
-                            let targets: Vec<AppEntry> = self
-                                .apps
-                                .iter()
-                                .filter(|a| self.selected_apps.contains(&a.id))
-                                .cloned()
-                                .collect();
-                            self.open_uninstall_modal(targets, self.bulk_silent, self.bulk_clean_junk);
-                        }
-                        if theme::secondary_button(ui, "Sobras")
-                            .on_hover_text("Varrer arquivos e registros residuais dos selecionados")
-                            .clicked()
-                        {
-                            let ids: Vec<String> = self.selected_apps.iter().cloned().collect();
-                            self.open_junk_only_modal(&format!("{} programa(s)", ids.len()));
-                            self.start_junk_scan(ids);
-                        }
-                        if theme::secondary_button(ui, "Desmarcar")
-                            .on_hover_text("Limpa a seleção atual de programas.")
-                            .clicked()
-                        {
-                            self.selected_apps.clear();
-                        }
-                    });
-                });
-            });
-    }
-
-    fn render_program_inspector(&mut self, ctx: &egui::Context) {
-        if self.section != Section::Programs {
-            return;
-        }
-
-        let focused_app = self
-            .focused_app_id
-            .as_ref()
-            .and_then(|id| self.apps.iter().find(|a| &a.id == id))
-            .cloned();
-
-        let inspector_w = if ctx.screen_rect().width() < 1080.0 {
-            262.0
-        } else {
-            300.0
-        };
-        egui::SidePanel::right("program_inspector_panel")
-            .exact_width(inspector_w)
-            .resizable(false)
-            .frame(
-                Frame::NONE
-                    .fill(theme::BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .inner_margin(Margin::same(16)),
-            )
-            .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    if let Some(app) = focused_app {
-                        let tex = self.get_or_load_icon(ctx, &app.id, &app.icon_base64);
-                        ui.horizontal(|ui| {
-                            if let Some(t) = tex {
-                                ui.image((t.id(), Vec2::splat(36.0)));
-                            } else {
-                                Frame::NONE
-                                    .fill(theme::BG_CARD)
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .show(ui, |ui| {
-                                        let (r, _) =
-                                            ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                                        icons::draw_grid(
-                                            ui.painter(),
-                                            r.shrink(7.0),
-                                            theme::TEXT_MUTED,
-                                        );
-                                    });
-                            }
-                            ui.vertical(|ui| {
-                                ui.set_max_width(inspector_w - 78.0);
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(&app.display_name)
-                                            .size(14.5)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(if app.publisher.is_empty() {
-                                            "Fabricante desconhecido"
-                                        } else {
-                                            &app.publisher
-                                        })
-                                        .size(11.0)
-                                        .color(theme::TEXT_MUTED),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                        });
-
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            let arch = if app.is64_bit { "64-BIT" } else { "32-BIT" };
-                            let (status_lbl, status_col) = if app.is_protected {
-                                ("PROTEGIDO", theme::ACCENT_AMBER)
-                            } else if app.is_orphaned || !app.is_valid {
-                                ("ÓRFÃO / INVÁLIDO", theme::ACCENT_AMBER)
-                            } else {
-                                ("VÁLIDO", theme::ACCENT_EMERALD)
-                            };
-                            for (txt, col) in [(arch, theme::TEXT_SILVER), (status_lbl, status_col)] {
-                                Frame::NONE
-                                    .fill(theme::BG_CARD)
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(Margin::symmetric(6, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(RichText::new(txt).font(FontId::monospace(9.0)).color(col));
-                                    });
-                            }
-                        });
-
-                        ui.add_space(10.0);
-
-                        // 2x2 Action Grid
-                        ui.columns(2, |cols| {
-                            cols[0].vertical_centered_justified(|ui| {
-                                if theme::primary_button(ui, "Desinstalar")
-                                    .on_hover_text("Abre a janela de desinstalação e limpeza de sobras deste programa.")
-                                    .clicked()
-                                {
-                                    self.open_uninstall_modal(
-                                        vec![app.clone()],
-                                        self.config.default_silent,
-                                        self.config.default_clean_junk,
-                                    );
-                                }
-                                ui.add_space(4.0);
-                                if theme::secondary_button(ui, "Varrer Sobras")
-                                    .on_hover_text("Procura arquivos e chaves de Registro residuais ligados a este programa.")
-                                    .clicked()
-                                {
-                                    self.open_junk_only_modal(&app.display_name);
-                                    self.start_junk_scan(vec![app.id.clone()]);
-                                }
-                            });
-                            cols[1].vertical_centered_justified(|ui| {
-                                let quiet_btn = egui::Button::new(
-                                    RichText::new("Silencioso").size(12.0).color(if app.quiet_possible {
-                                        Color32::WHITE
-                                    } else {
-                                        theme::TEXT_MUTED
-                                    }),
-                                )
-                                .corner_radius(CornerRadius::same(8));
-                                if ui
-                                    .add_enabled(app.quiet_possible, quiet_btn)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(if app.quiet_possible {
-                                        "Desinstala sem abrir janelas interativas do instalador."
-                                    } else {
-                                        "Este programa não informa suporte a modo silencioso."
-                                    })
-                                    .clicked()
-                                {
-                                    self.open_uninstall_modal(
-                                        vec![app.clone()],
-                                        true,
-                                        self.config.default_clean_junk,
-                                    );
-                                }
-                                ui.add_space(4.0);
-                                let mod_btn = egui::Button::new(
-                                    RichText::new("Modificar").size(12.0).color(if app.modify_possible {
-                                        Color32::WHITE
-                                    } else {
-                                        theme::TEXT_MUTED
-                                    }),
-                                )
-                                .corner_radius(CornerRadius::same(8));
-                                if ui
-                                    .add_enabled(app.modify_possible, mod_btn)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(if app.modify_possible {
-                                        "Abre o assistente de reparo ou alteração de recursos do programa."
-                                    } else {
-                                        "Este programa não oferece opção de modificar/reparar."
-                                    })
-                                    .clicked()
-                                {
-                                    let b = Arc::clone(&self.bridge);
-                                    let tx = self.bg_tx.clone();
-                                    let id = app.id.clone();
-                                    std::thread::spawn(move || {
-                                        if let Err(e) = b.call("modify_app", json!({ "id": id })) {
-                                            let _ = tx.send(BgResult::Toast(e, true));
-                                        }
-                                    });
-                                }
-                            });
-                        });
-
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-
-                        ScrollArea::vertical()
-                            .id_salt("inspector_scroll_rich_v2")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    let installer_label = match app.uninstaller_kind.as_str() {
-                                        "Unknown" | "" => "Padrão".to_string(),
-                                        "Msiexec" => "MSI (Windows)".to_string(),
-                                        "StoreApp" => "Microsoft Store".to_string(),
-                                        "InnoSetup" => "Inno Setup".to_string(),
-                                        other => other.to_string(),
-                                    };
-                                    let fields = [
-                                        ("TAMANHO", theme::format_bytes(app.estimated_size_bytes)),
-                                        ("INSTALADOR", installer_label),
-                                        (
-                                            "VERSÃO",
-                                            if app.version.is_empty() {
-                                                "—".into()
-                                            } else {
-                                                app.version.clone()
-                                            },
-                                        ),
-                                        (
-                                            "INSTALADO EM",
-                                            app.install_date.clone().unwrap_or_else(|| "—".into()),
-                                        ),
-                                        (
-                                            "INICIALIZAÇÃO",
-                                            format!("{} entrada(s)", app.startup_count),
-                                        ),
-                                    ];
-
-                                    for (k, v) in fields {
-                                        Frame::NONE
-                                            .fill(theme::BG_CARD)
-                                            .corner_radius(CornerRadius::same(7))
-                                            .inner_margin(Margin::symmetric(10, 5))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(k)
-                                                            .font(FontId::monospace(9.5))
-                                                            .color(theme::TEXT_MUTED),
-                                                    );
-                                                    ui.with_layout(
-                                                        Layout::right_to_left(Align::Center),
-                                                        |ui| {
-                                                            ui.set_max_width(150.0);
-                                                            ui.add(
-                                                                Label::new(
-                                                                    RichText::new(&v)
-                                                                        .font(FontId::monospace(10.8))
-                                                                        .color(theme::TEXT_PRIMARY),
-                                                                )
-                                                                .truncate(),
-                                                            )
-                                                            .on_hover_text(v);
-                                                        },
-                                                    );
-                                                });
-                                            });
-                                        ui.add_space(3.0);
-                                    }
-
-                                    // Interactive technical sections
-                                    if !app.install_location.is_empty() {
-                                        ui.add_space(7.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("LOCAL DE INSTALAÇÃO")
-                                                    .font(FontId::monospace(9.5))
-                                                    .color(theme::TEXT_MUTED),
-                                            );
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if theme::icon_button(ui, vec2(20.0, 20.0), false, |p, r, c| {
-                                                    icons::draw_copy(p, r, c);
-                                                })
-                                                .on_hover_text("Copiar caminho")
-                                                .clicked()
-                                                {
-                                                    ctx.copy_text(app.install_location.clone());
-                                                    self.show_toast("Pasta copiada.", false);
-                                                }
-                                                if theme::icon_button(ui, vec2(20.0, 20.0), false, |p, r, c| {
-                                                    icons::draw_folder(p, r, c);
-                                                })
-                                                .on_hover_text("Abrir no Explorer")
-                                                .clicked()
-                                                {
-                                                    let b = Arc::clone(&self.bridge);
-                                                    let tx = self.bg_tx.clone();
-                                                    let id = app.id.clone();
-                                                    std::thread::spawn(move || {
-                                                        if let Err(e) = b.call("open_install_location", json!({ "id": id })) {
-                                                            let _ = tx.send(BgResult::Toast(e, true));
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                        });
-                                        Frame::NONE
-                                            .fill(theme::BG_OBSIDIAN)
-                                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                                            .corner_radius(CornerRadius::same(7))
-                                            .inner_margin(Margin::same(7))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(&app.install_location)
-                                                            .font(FontId::monospace(10.0))
-                                                            .color(theme::TEXT_SILVER),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
-                                    }
-
-                                    if !app.registry_path.is_empty() {
-                                        ui.add_space(7.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("CHAVE DO REGISTRO")
-                                                    .font(FontId::monospace(9.5))
-                                                    .color(theme::TEXT_MUTED),
-                                            );
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if theme::icon_button(ui, vec2(20.0, 20.0), false, |p, r, c| {
-                                                    icons::draw_copy(p, r, c);
-                                                })
-                                                .on_hover_text("Copiar chave")
-                                                .clicked()
-                                                {
-                                                    ctx.copy_text(app.registry_path.clone());
-                                                    self.show_toast("Chave de registro copiada.", false);
-                                                }
-                                                if theme::icon_button(ui, vec2(20.0, 20.0), false, |p, r, c| {
-                                                    icons::draw_registry(p, r, c);
-                                                })
-                                                .on_hover_text("Abrir no Editor de Registro")
-                                                .clicked()
-                                                {
-                                                    let b = Arc::clone(&self.bridge);
-                                                    let tx = self.bg_tx.clone();
-                                                    let id = app.id.clone();
-                                                    std::thread::spawn(move || {
-                                                        if let Err(e) = b.call("open_reg_key", json!({ "id": id })) {
-                                                            let _ = tx.send(BgResult::Toast(e, true));
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                        });
-                                        Frame::NONE
-                                            .fill(theme::BG_OBSIDIAN)
-                                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                                            .corner_radius(CornerRadius::same(7))
-                                            .inner_margin(Margin::same(7))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(&app.registry_path)
-                                                            .font(FontId::monospace(9.8))
-                                                            .color(theme::TEXT_SILVER),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
-                                    }
-
-                                    if !app.uninstall_string.is_empty() {
-                                        ui.add_space(7.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("COMANDO DE DESINSTALAÇÃO")
-                                                    .font(FontId::monospace(9.5))
-                                                    .color(theme::TEXT_MUTED),
-                                            );
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if theme::icon_button(ui, vec2(20.0, 20.0), false, |p, r, c| {
-                                                    icons::draw_copy(p, r, c);
-                                                })
-                                                .on_hover_text("Copiar comando")
-                                                .clicked()
-                                                {
-                                                    ctx.copy_text(app.uninstall_string.clone());
-                                                    self.show_toast("Comando copiado.", false);
-                                                }
-                                            });
-                                        });
-                                        Frame::NONE
-                                            .fill(theme::BG_OBSIDIAN)
-                                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                                            .corner_radius(CornerRadius::same(7))
-                                            .inner_margin(Margin::same(7))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(&app.uninstall_string)
-                                                            .font(FontId::monospace(9.8))
-                                                            .color(theme::TEXT_MUTED),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
-                                    }
-
-                                    // Maintenance: delete broken/orphan registry entry
-                                    if !app.registry_path.is_empty() {
-                                        ui.add_space(10.0);
-                                        let confirming = self.confirm_delete_reg_id.as_deref() == Some(&app.id);
-                                        if confirming {
-                                            ui.horizontal(|ui| {
-                                                if theme::danger_button(ui, "Confirmar Remoção da Chave")
-                                                    .on_hover_text("Apaga definitivamente esta entrada da lista de programas do Registro.")
-                                                    .clicked()
-                                                {
-                                                    let b = Arc::clone(&self.bridge);
-                                                    let tx = self.bg_tx.clone();
-                                                    let id = app.id.clone();
-                                                    std::thread::spawn(move || {
-                                                        let r = b.call("delete_reg_entry", json!({ "id": id })).map(|_| ());
-                                                        let _ = tx.send(BgResult::RegEntryDeleted(id, r));
-                                                    });
-                                                }
-                                                if theme::secondary_button(ui, "Cancelar")
-                                                    .on_hover_text("Cancela a remoção da chave do Registro.")
-                                                    .clicked()
-                                                {
-                                                    self.confirm_delete_reg_id = None;
-                                                }
-                                            });
-                                        } else if theme::danger_button(ui, "Remover Entrada do Registro")
-                                            .on_hover_text("Remove apenas o registro do desinstalador (útil para entradas órfãs).")
-                                            .clicked()
-                                        {
-                                            self.confirm_delete_reg_id = Some(app.id.clone());
-                                        }
-                                    }
-                                });
-                            });
-                    } else {
-                        ui.label(
-                            RichText::new("DETALHES DO PROGRAMA")
-                                .font(FontId::monospace(10.0))
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(
-                                "Clique em qualquer programa da lista para inspecionar tamanho, pasta, chave no Registro e ações avançadas.",
-                            )
-                            .size(12.0)
-                            .color(theme::TEXT_SILVER),
-                        );
-                    }
-                });
-            });
-    }
-
-    fn render_programs(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let total_size: i64 = self.apps.iter().map(|a| a.estimated_size_bytes.max(0)).sum();
-        let desktop_cnt = self.apps.iter().filter(|a| a.category == "desktop").count();
-        let store_cnt = self.apps.iter().filter(|a| a.category == "store").count();
-        let game_cnt = self.apps.iter().filter(|a| a.category == "game").count();
-        let normal_cnt = desktop_cnt + game_cnt;
-        let orphan_cnt = self.apps.iter().filter(|a| a.is_orphaned || !a.is_valid).count();
-        let visible_startups_total = self
-            .startup_items
-            .iter()
-            .filter(|i| self.config.show_hidden_startup || i.in_task_manager)
-            .count();
-        let active_startups = self
-            .startup_items
-            .iter()
-            .filter(|i| (self.config.show_hidden_startup || i.in_task_manager) && !i.disabled)
-            .count();
-
-        let filtered = self.filtered_apps();
-
-        if self.modal.is_none() && !ctx.wants_keyboard_input() {
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::A)) {
-                for a in &filtered {
-                    self.selected_apps.insert(a.id.clone());
-                }
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.selected_apps.clear();
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::F5)) && !self.apps_loading {
-                self.refresh_apps();
-            }
-        }
-
-        // Top 4 KPI Cards
-        let avail_w = ui.available_width();
-        let gap = 8.0_f32;
-        let card_w = ((avail_w - gap * 3.0) / 4.0).max(110.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            Self::stat_card(
-                ui,
-                card_w,
-                "PROGRAMAS",
-                &self.apps.len().to_string(),
-                &format!("{} normais • {} Windows", normal_cnt, store_cnt),
-            );
-            Self::stat_card(
-                ui,
-                card_w,
-                "ESPAÇO OCUPADO",
-                &theme::format_bytes(total_size),
-                "Estimativa total",
-            );
-            Self::stat_card(
-                ui,
-                card_w,
-                "LOJA & JOGOS",
-                &(store_cnt + game_cnt).to_string(),
-                &format!("{} Store • {} Jogos", store_cnt, game_cnt),
-            );
-            Self::stat_card(
-                ui,
-                card_w,
-                "INICIALIZAÇÃO",
-                &active_startups.to_string(),
-                &format!("ativas de {}", visible_startups_total),
-            );
-        });
-
-        ui.add_space(8.0);
-
-        // Visual Space Map bar (fills top area with real interactive density!)
-        self.render_storage_map(ui, &filtered);
-
-        ui.add_space(8.0);
-
-        // Responsive Filter Toolbar
-        let narrow_center = avail_w < 600.0;
-        let compact_toolbar = avail_w < 860.0;
-        let show_date_col = avail_w >= 540.0;
-        Frame::NONE
-            .fill(theme::BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(11))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        let filters = [
-                            (AppFilter::All, "Todos"),
-                            (AppFilter::Desktop, "Desktop"),
-                            (AppFilter::Store, "Windows"),
-                            (AppFilter::Game, "Jogos"),
-                            (AppFilter::Orphans, "Órfãos"),
-                        ];
-                        for (f, label) in filters {
-                            let active = self.app_filter == f;
-                            let btn = egui::Button::new(
-                                RichText::new(label)
-                                    .size(11.5)
-                                    .strong()
-                                    .color(if active {
-                                        theme::BG_OBSIDIAN
-                                    } else {
-                                        theme::TEXT_SILVER
-                                    }),
-                            )
-                            .fill(if active {
-                                theme::ACCENT_WHITE
-                            } else {
-                                theme::BG_CARD
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if active {
-                                    Color32::WHITE
-                                } else {
-                                    theme::BORDER_SUBTLE
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(7));
-                            let f_tip = match f {
-                                AppFilter::All => "Mostra todos os programas detectados.",
-                                AppFilter::Desktop => "Filtra apenas programas tradicionais instalados no computador.",
-                                AppFilter::Store => "Filtra apenas aplicativos do Windows / Microsoft Store.",
-                                AppFilter::Game => "Filtra apenas jogos detectados (Steam, Epic, Xbox, etc.).",
-                                AppFilter::Orphans => "Mostra apenas registros órfãos ou com instalador ausente.",
-                            };
-                            if ui
-                                .add(btn)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(f_tip)
-                                .clicked()
-                            {
-                                self.app_filter = f;
-                            }
-                        }
-
-                        if !narrow_center {
-                            ui.separator();
-
-                            let mut sys = self.include_system;
-                            if theme::labeled_checkbox_tip(
-                                ui,
-                                &mut sys,
-                                "Sistema",
-                                "Exibe também componentes internos e atualizações do Windows na lista.",
-                            ) {
-                                self.include_system = sys;
-                                self.refresh_apps();
-                            }
-                            theme::labeled_checkbox_tip(
-                                ui,
-                                &mut self.only_quiet,
-                                "Silenciosos",
-                                "Filtra para mostrar apenas aplicativos que suportam desinstalação silenciosa.",
-                            );
-                        }
-
-                        if !compact_toolbar {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                Self::render_programs_sort_and_search(self, ui, 165.0);
-                            });
-                        }
-                    });
-
-                    if narrow_center {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let mut sys = self.include_system;
-                            if theme::labeled_checkbox_tip(
-                                ui,
-                                &mut sys,
-                                "Sistema",
-                                "Exibe também componentes internos e atualizações do Windows na lista.",
-                            ) {
-                                self.include_system = sys;
-                                self.refresh_apps();
-                            }
-                            ui.add_space(8.0);
-                            theme::labeled_checkbox_tip(
-                                ui,
-                                &mut self.only_quiet,
-                                "Silenciosos",
-                                "Filtra para mostrar apenas aplicativos que suportam desinstalação silenciosa.",
-                            );
-                        });
-                    }
-
-                    if compact_toolbar {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let search_w = (ui.available_width() - 270.0).clamp(80.0, 270.0);
-                            Self::search_box(
-                                ui,
-                                "app_search_compact",
-                                &mut self.app_search,
-                                search_w,
-                                "Buscar programa...",
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                Self::render_programs_sort_buttons(self, ui);
-                            });
-                        });
-                    }
-                });
-            });
-
-        ui.add_space(8.0);
-
-        let visible_selected_count = filtered
-            .iter()
-            .filter(|a| self.selected_apps.contains(&a.id))
-            .count();
-        let all_visible_selected = !filtered.is_empty() && visible_selected_count == filtered.len();
-        let select_all_state = if all_visible_selected {
-            theme::CheckState::Checked
-        } else if visible_selected_count > 0 {
-            theme::CheckState::Indeterminate
-        } else {
-            theme::CheckState::Unchecked
-        };
-
-        // Program Table Panel
-        Frame::NONE
-            .fill(theme::BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_height(ui.available_height());
-
-                ui.vertical(|ui| {
-                    // Header bar with Select All + Invert + Columns
-                    Frame::NONE
-                        .fill(theme::BG_CARD)
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let tri_resp = theme::tri_checkbox(ui, select_all_state);
-                                let toggle_all_lbl = if all_visible_selected {
-                                    "Desmarcar Tudo"
-                                } else {
-                                    "Selecionar Tudo"
-                                };
-                                let lbl_resp = ui
-                                    .add(
-                                        Label::new(
-                                            RichText::new(toggle_all_lbl)
-                                                .size(11.5)
-                                                .strong()
-                                                .color(if visible_selected_count > 0 {
-                                                    Color32::WHITE
-                                                } else {
-                                                    theme::TEXT_SILVER
-                                                }),
-                                        )
-                                        .sense(Sense::click()),
-                                    )
-                                    .on_hover_cursor(CursorIcon::PointingHand);
-
-                                if (tri_resp.clicked() || lbl_resp.clicked()) && !filtered.is_empty()
-                                {
-                                    if all_visible_selected {
-                                        for a in &filtered {
-                                            self.selected_apps.remove(&a.id);
-                                        }
-                                    } else {
-                                        for a in &filtered {
-                                            self.selected_apps.insert(a.id.clone());
-                                        }
-                                    }
-                                }
-
-                                let inv_resp = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Inverter")
-                                                .size(10.5)
-                                                .color(theme::TEXT_SILVER),
-                                        )
-                                        .fill(Color32::from_rgb(24, 24, 32))
-                                        .corner_radius(CornerRadius::same(5)),
-                                    )
-                                    .on_hover_cursor(CursorIcon::PointingHand);
-                                if inv_resp.clicked() && !filtered.is_empty() {
-                                    for a in &filtered {
-                                        if self.selected_apps.contains(&a.id) {
-                                            self.selected_apps.remove(&a.id);
-                                        } else {
-                                            self.selected_apps.insert(a.id.clone());
-                                        }
-                                    }
-                                }
-
-                                ui.label(
-                                    RichText::new(format!("• {} itens", filtered.len()))
-                                        .font(FontId::monospace(10.0))
-                                        .color(theme::TEXT_MUTED),
-                                );
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.add_space(54.0);
-                                    ui.allocate_ui_with_layout(
-                                        vec2(64.0, 16.0),
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new("TAMANHO")
-                                                    .font(FontId::monospace(9.5))
-                                                    .color(theme::TEXT_MUTED),
-                                            );
-                                        },
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        vec2(44.0, 16.0),
-                                        Layout::centered_and_justified(egui::Direction::LeftToRight),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new("TIPO")
-                                                    .font(FontId::monospace(9.5))
-                                                    .color(theme::TEXT_MUTED),
-                                            );
-                                        },
-                                    );
-                                    if show_date_col {
-                                        ui.allocate_ui_with_layout(
-                                            vec2(72.0, 16.0),
-                                            Layout::centered_and_justified(egui::Direction::LeftToRight),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new("INSTALADO")
-                                                        .font(FontId::monospace(9.5))
-                                                        .color(theme::TEXT_MUTED),
-                                                );
-                                            },
-                                        );
-                                    }
-                                });
-                            });
-                        });
-
-                    ui.add_space(4.0);
-
-                    if self.apps_loading && self.apps.is_empty() {
-                        ui.add_space(80.0);
-                        ui.vertical_centered(|ui| {
-                            ui.spinner();
-                            ui.add_space(10.0);
-                            let msg = self
-                                .progress
-                                .as_ref()
-                                .map(|p| p.message.as_str())
-                                .unwrap_or("Escaneando programas instalados...");
-                            ui.label(RichText::new(msg).size(13.0).color(theme::TEXT_SILVER));
-                        });
-                    } else if let Some(ref err) = self.apps_error.clone() {
-                        ui.add_space(60.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("Falha ao listar programas")
-                                    .strong()
-                                    .color(theme::ACCENT_RED),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(err).size(11.5).color(theme::TEXT_SILVER));
-                            ui.add_space(10.0);
-                            if theme::primary_button(ui, "Tentar Novamente").clicked() {
-                                self.refresh_apps();
-                            }
-                        });
-                    } else if filtered.is_empty() {
-                        ui.add_space(80.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("Nenhum programa encontrado para este filtro.")
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        });
-                    } else {
-                        let mut quick_uninstall: Option<(AppEntry, bool)> = None;
-                        let mut quick_scan_junk: Option<AppEntry> = None;
-                        let mut quick_modify: Option<String> = None;
-                        let mut quick_open_loc: Option<String> = None;
-                        let mut quick_open_reg: Option<String> = None;
-                        let mut quick_del_reg: Option<String> = None;
-                        let mut quick_copy: Option<(String, &'static str)> = None;
-                        let mut newly_focused: Option<String> = None;
-
-                        ScrollArea::vertical()
-                            .id_salt("programs_scroll_v5")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-
-                                    for (idx, app) in filtered.iter().enumerate() {
-                                        let is_checked = self.selected_apps.contains(&app.id);
-                                        let is_focused =
-                                            self.focused_app_id.as_deref() == Some(&app.id);
-                                        let row_bg = if is_checked {
-                                            Color32::from_rgb(26, 26, 35)
-                                        } else if is_focused {
-                                            theme::BG_SELECTED
-                                        } else if idx % 2 == 1 {
-                                            Color32::from_rgb(13, 13, 17)
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        };
-
-                                        let tex =
-                                            self.get_or_load_icon(ctx, &app.id, &app.icon_base64);
-
-                                        Frame::NONE
-                                            .fill(row_bg)
-                                            .stroke(if is_checked {
-                                                Stroke::new(1.0_f32, Color32::from_rgb(92, 92, 110))
-                                            } else if is_focused {
-                                                Stroke::new(1.0_f32, theme::BORDER_STRONG)
-                                            } else {
-                                                Stroke::NONE
-                                            })
-                                            .corner_radius(CornerRadius::same(8))
-                                            .inner_margin(Margin::symmetric(10, 6))
-                                            .show(ui, |ui| {
-                                                let row_w = ui.available_width();
-                                                ui.allocate_ui_with_layout(
-                                                    vec2(row_w, 34.0),
-                                                    Layout::left_to_right(Align::Center),
-                                                    |ui| {
-                                                        // 1. Checkbox
-                                                        let mut chk = is_checked;
-                                                        if theme::checkbox(ui, &mut chk) {
-                                                            if chk {
-                                                                self.selected_apps
-                                                                    .insert(app.id.clone());
-                                                            } else {
-                                                                self.selected_apps.remove(&app.id);
-                                                            }
-                                                        }
-
-                                                        // 2. Clickable Icon + Name + Publisher + Context Menu
-                                                        let right_cols_reserve = if show_date_col { 294.0_f32 } else { 216.0_f32 };
-                                                        let mid_w = (ui.available_width()
-                                                            - right_cols_reserve)
-                                                            .max(85.0);
-
-                                                        let (mid_rect, mid_resp) = ui
-                                                            .allocate_exact_size(
-                                                                vec2(mid_w, 34.0),
-                                                                Sense::click(),
-                                                            );
-                                                        let mid_resp = mid_resp.on_hover_cursor(
-                                                            CursorIcon::PointingHand,
-                                                        );
-
-                                                        if ui.is_rect_visible(mid_rect) {
-                                                            let icon_rect = Rect::from_center_size(
-                                                                pos2(
-                                                                    mid_rect.left() + 12.0,
-                                                                    mid_rect.center().y,
-                                                                ),
-                                                                vec2(22.0, 22.0),
-                                                            );
-                                                            if let Some(t) = tex {
-                                                                ui.painter().image(
-                                                                    t.id(),
-                                                                    icon_rect,
-                                                                    Rect::from_min_max(
-                                                                        pos2(0.0, 0.0),
-                                                                        pos2(1.0, 1.0),
-                                                                    ),
-                                                                    Color32::WHITE,
-                                                                );
-                                                            } else {
-                                                                ui.painter().rect(
-                                                                    icon_rect,
-                                                                    CornerRadius::same(5),
-                                                                    theme::BG_CARD,
-                                                                    Stroke::new(
-                                                                        1.0_f32,
-                                                                        theme::BORDER_SUBTLE,
-                                                                    ),
-                                                                    StrokeKind::Inside,
-                                                                );
-                                                                icons::draw_grid(
-                                                                    ui.painter(),
-                                                                    icon_rect.shrink(4.5),
-                                                                    theme::TEXT_MUTED,
-                                                                );
-                                                            }
-
-                                                            let text_rect = Rect::from_min_max(
-                                                                pos2(
-                                                                    mid_rect.left() + 31.0,
-                                                                    mid_rect.top(),
-                                                                ),
-                                                                mid_rect.max,
-                                                            );
-                                                            let mut text_ui = ui.new_child(
-                                                                egui::UiBuilder::new()
-                                                                    .max_rect(text_rect)
-                                                                    .layout(Layout::top_down(
-                                                                        Align::Min,
-                                                                    )),
-                                                            );
-                                                            text_ui.spacing_mut().item_spacing.y =
-                                                                1.0;
-
-                                                            let title_str = if app.version.is_empty()
-                                                                || app
-                                                                    .display_name
-                                                                    .contains(&app.version)
-                                                            {
-                                                                app.display_name.clone()
-                                                            } else {
-                                                                format!(
-                                                                    "{}  v{}",
-                                                                    app.display_name, app.version
-                                                                )
-                                                            };
-                                                            text_ui.add(
-                                                                Label::new(
-                                                                    RichText::new(title_str)
-                                                                        .size(12.5)
-                                                                        .strong()
-                                                                        .color(Color32::WHITE),
-                                                                )
-                                                                .truncate(),
-                                                            );
-
-                                                            let pub_name = if app.publisher.is_empty() {
-                                                                "Fabricante desconhecido"
-                                                            } else {
-                                                                &app.publisher
-                                                            };
-                                                            let arch_tag = if app.is64_bit { "64-bit" } else { "32-bit" };
-                                                            let mut sub_line = format!("{} • {}", pub_name, arch_tag);
-                                                            if app.is_orphaned || !app.is_valid {
-                                                                sub_line.push_str(" • ÓRFÃO");
-                                                            }
-                                                            text_ui.add(
-                                                                Label::new(
-                                                                    RichText::new(sub_line)
-                                                                        .size(10.5)
-                                                                        .color(if app.is_orphaned || !app.is_valid {
-                                                                            theme::ACCENT_AMBER
-                                                                        } else {
-                                                                            theme::TEXT_MUTED
-                                                                        }),
-                                                                )
-                                                                .truncate(),
-                                                            );
-                                                        }
-
-                                                        if mid_resp.double_clicked() {
-                                                            newly_focused = Some(app.id.clone());
-                                                            quick_uninstall = Some((app.clone(), self.config.default_silent));
-                                                        } else if mid_resp.clicked() {
-                                                            newly_focused = Some(app.id.clone());
-                                                        }
-
-                                                        mid_resp.context_menu(|ui| {
-                                                            if ui.button("Desinstalar...").clicked() {
-                                                                quick_uninstall = Some((app.clone(), self.config.default_silent));
-                                                                ui.close_menu();
-                                                            }
-                                                            if app.quiet_possible
-                                                                && ui.button("Desinstalar Silencioso").clicked()
-                                                            {
-                                                                quick_uninstall = Some((app.clone(), true));
-                                                                ui.close_menu();
-                                                            }
-                                                            if app.modify_possible
-                                                                && ui.button("Modificar / Reparar").clicked()
-                                                            {
-                                                                quick_modify = Some(app.id.clone());
-                                                                ui.close_menu();
-                                                            }
-                                                            if ui.button("Varrer Sobras (Arquivos e Registro)").clicked() {
-                                                                quick_scan_junk = Some(app.clone());
-                                                                ui.close_menu();
-                                                            }
-                                                            ui.separator();
-                                                            if !app.install_location.is_empty()
-                                                                && ui.button("Abrir Pasta no Explorer").clicked()
-                                                            {
-                                                                quick_open_loc = Some(app.id.clone());
-                                                                ui.close_menu();
-                                                            }
-                                                            if !app.registry_path.is_empty()
-                                                                && ui.button("Abrir no Editor de Registro").clicked()
-                                                            {
-                                                                quick_open_reg = Some(app.id.clone());
-                                                                ui.close_menu();
-                                                            }
-                                                            if !app.uninstall_string.is_empty()
-                                                                && ui.button("Copiar Comando de Desinstalação").clicked()
-                                                            {
-                                                                quick_copy = Some((app.uninstall_string.clone(), "Comando copiado."));
-                                                                ui.close_menu();
-                                                            }
-                                                            if !app.registry_path.is_empty() {
-                                                                ui.separator();
-                                                                if ui.button("Remover Entrada do Registro").clicked() {
-                                                                    quick_del_reg = Some(app.id.clone());
-                                                                    ui.close_menu();
-                                                                }
-                                                            }
-                                                        });
-
-                                                        // 3. Right columns: Trash, Scan Junk, Size, Type badge, Date, Quiet bolt
-                                                        ui.with_layout(
-                                                            Layout::right_to_left(Align::Center),
-                                                            |ui| {
-                                                                ui.spacing_mut().item_spacing.x = 5.0;
-
-                                                                if theme::icon_button(
-                                                                    ui,
-                                                                    vec2(24.0, 24.0),
-                                                                    true,
-                                                                    |p, r, c| {
-                                                                        icons::draw_trash(
-                                                                            p,
-                                                                            r,
-                                                                            if c == Color32::WHITE {
-                                                                                Color32::WHITE
-                                                                            } else {
-                                                                                theme::ACCENT_RED
-                                                                            },
-                                                                        );
-                                                                    },
-                                                                )
-                                                                .on_hover_text("Desinstalar")
-                                                                .clicked()
-                                                                {
-                                                                    quick_uninstall = Some((
-                                                                        app.clone(),
-                                                                        self.config.default_silent,
-                                                                    ));
-                                                                }
-
-                                                                if theme::icon_button(
-                                                                    ui,
-                                                                    vec2(24.0, 24.0),
-                                                                    false,
-                                                                    |p, r, c| icons::draw_spark(p, r, c),
-                                                                )
-                                                                .on_hover_text("Varrer sobras deste programa")
-                                                                .clicked()
-                                                                {
-                                                                    quick_scan_junk = Some(app.clone());
-                                                                }
-
-                                                                ui.allocate_ui_with_layout(
-                                                                    vec2(64.0, 22.0),
-                                                                    Layout::right_to_left(
-                                                                        Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        ui.label(
-                                                                            RichText::new(
-                                                                                theme::format_bytes(
-                                                                                    app.estimated_size_bytes,
-                                                                                ),
-                                                                            )
-                                                                            .font(FontId::monospace(
-                                                                                10.8,
-                                                                            ))
-                                                                            .color(theme::TEXT_SILVER),
-                                                                        );
-                                                                    },
-                                                                );
-
-                                                                let badge = match app.category.as_str() {
-                                                                    "store" => "STORE",
-                                                                    "game" => "JOGO",
-                                                                    "system" => "SIS",
-                                                                    _ => "APP",
-                                                                };
-                                                                let (b_pill, _) = ui.allocate_exact_size(
-                                                                    vec2(44.0, 19.0),
-                                                                    Sense::hover(),
-                                                                );
-                                                                ui.painter().rect(
-                                                                    b_pill,
-                                                                    CornerRadius::same(5),
-                                                                    theme::BG_CARD,
-                                                                    Stroke::new(
-                                                                        1.0_f32,
-                                                                        theme::BORDER_SUBTLE,
-                                                                    ),
-                                                                    StrokeKind::Inside,
-                                                                );
-                                                                ui.painter().text(
-                                                                    b_pill.center(),
-                                                                    egui::Align2::CENTER_CENTER,
-                                                                    badge,
-                                                                    FontId::monospace(9.0),
-                                                                    theme::TEXT_SILVER,
-                                                                );
-
-                                                                if show_date_col {
-                                                                    ui.allocate_ui_with_layout(
-                                                                        vec2(72.0, 20.0),
-                                                                        Layout::centered_and_justified(
-                                                                            egui::Direction::LeftToRight,
-                                                                        ),
-                                                                        |ui| {
-                                                                            ui.label(
-                                                                                RichText::new(
-                                                                                    app.install_date
-                                                                                        .as_deref()
-                                                                                        .unwrap_or("—"),
-                                                                                )
-                                                                                .font(FontId::monospace(10.0))
-                                                                                .color(theme::TEXT_MUTED),
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                }
-
-                                                                if app.quiet_possible {
-                                                                    let (b_rect, b_resp) = ui
-                                                                        .allocate_exact_size(
-                                                                            vec2(14.0, 14.0),
-                                                                            Sense::hover(),
-                                                                        );
-                                                                    icons::draw_bolt(
-                                                                        ui.painter(),
-                                                                        b_rect,
-                                                                        theme::TEXT_SILVER,
-                                                                    );
-                                                                    b_resp.on_hover_text(
-                                                                        "Suporta modo silencioso",
-                                                                    );
-                                                                }
-                                                            },
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                    }
-                                });
-                            });
-
-                        if let Some(fid) = newly_focused {
-                            self.focused_app_id = Some(fid);
-                            self.confirm_delete_reg_id = None;
-                        }
-                        if let Some((target, silent)) = quick_uninstall {
-                            self.open_uninstall_modal(
-                                vec![target],
-                                silent,
-                                self.config.default_clean_junk,
-                            );
-                        }
-                        if let Some(target) = quick_scan_junk {
-                            self.open_junk_only_modal(&target.display_name);
-                            self.start_junk_scan(vec![target.id]);
-                        }
-                        if let Some(id) = quick_modify {
-                            let b = Arc::clone(&self.bridge);
-                            let tx = self.bg_tx.clone();
-                            std::thread::spawn(move || {
-                                if let Err(e) = b.call("modify_app", json!({ "id": id })) {
-                                    let _ = tx.send(BgResult::Toast(e, true));
-                                }
-                            });
-                        }
-                        if let Some(id) = quick_open_loc {
-                            let b = Arc::clone(&self.bridge);
-                            let tx = self.bg_tx.clone();
-                            std::thread::spawn(move || {
-                                if let Err(e) = b.call("open_install_location", json!({ "id": id })) {
-                                    let _ = tx.send(BgResult::Toast(e, true));
-                                }
-                            });
-                        }
-                        if let Some(id) = quick_open_reg {
-                            let b = Arc::clone(&self.bridge);
-                            let tx = self.bg_tx.clone();
-                            std::thread::spawn(move || {
-                                if let Err(e) = b.call("open_reg_key", json!({ "id": id })) {
-                                    let _ = tx.send(BgResult::Toast(e, true));
-                                }
-                            });
-                        }
-                        if let Some(id) = quick_del_reg {
-                            let b = Arc::clone(&self.bridge);
-                            let tx = self.bg_tx.clone();
-                            std::thread::spawn(move || {
-                                let r = b.call("delete_reg_entry", json!({ "id": id })).map(|_| ());
-                                let _ = tx.send(BgResult::RegEntryDeleted(id, r));
-                            });
-                        }
-                        if let Some((txt, msg)) = quick_copy {
-                            ctx.copy_text(txt);
-                            self.show_toast(msg, false);
-                        }
-                    }
-                });
-            });
-    }
-
-    fn render_programs_sort_buttons(&mut self, ui: &mut egui::Ui) {
-        let refresh_resp = theme::icon_button(ui, vec2(28.0, 28.0), false, |p, r, c| {
-            icons::draw_refresh(p, r, c);
-        })
-        .on_hover_text("Atualizar lista (F5)");
-        if refresh_resp.clicked() && !self.apps_loading {
-            self.refresh_apps();
-        }
-
-        for (s, label) in [
-            (SortBy::Date, "Data"),
-            (SortBy::Size, "Tamanho"),
-            (SortBy::Name, "Nome"),
-        ] {
-            let active = self.sort_by == s;
-            let arrow = if active {
-                if self.sort_asc {
-                    " ^"
-                } else {
-                    " v"
-                }
-            } else {
-                ""
-            };
-            let text = format!("{}{}", label, arrow);
-            if ui
-                .selectable_label(active, RichText::new(text).size(11.5))
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
-                if self.sort_by == s {
-                    self.sort_asc = !self.sort_asc;
-                } else {
-                    self.sort_by = s;
-                    self.sort_asc = s == SortBy::Name;
-                }
-            }
-        }
-    }
-
-    fn render_programs_sort_and_search(&mut self, ui: &mut egui::Ui, search_w: f32) {
-        self.render_programs_sort_buttons(ui);
-        ui.add_space(4.0);
-        Self::search_box(
-            ui,
-            "app_search_wide",
-            &mut self.app_search,
-            search_w,
-            "Buscar programa...",
-        );
+    pub(crate) fn search_box(ui: &mut egui::Ui, id_salt: &str, text: &mut String, width: f32, hint: &str) {
+        let _ = ui_widgets::search_field(ui, Id::new(id_salt), text, hint, width, None, false);
     }
 
     fn settings_toggle_row(
@@ -3455,14 +1668,15 @@ impl D4leteApp {
         val: &mut bool,
         changed: &mut bool,
     ) {
+        let t = theme::tokens(ui);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.set_max_width(desc_w);
-                ui.label(RichText::new(title).size(13.0).strong().color(Color32::WHITE));
-                ui.label(RichText::new(desc).size(11.5).color(theme::TEXT_MUTED));
+                ui.label(RichText::new(title).font(FontId::new(12.5, theme::semibold_family())).color(t.text));
+                ui.add(Label::new(RichText::new(desc).size(11.5).color(t.text_muted)).wrap());
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::toggle_switch(ui, *val).on_hover_text(desc).clicked() {
+                if theme::toggle_switch(ui, *val).clicked() {
                     *val = !*val;
                     *changed = true;
                 }
@@ -3470,364 +1684,819 @@ impl D4leteApp {
         });
     }
 
-    fn render_settings(&mut self, ui: &mut egui::Ui) {
+    fn render_programs_workstation(&mut self, ctx: &egui::Context, show_hidden_tab: bool) {
+        let (filtered_indices, regex_invalid) = self.compute_filtered_indices(show_hidden_tab);
+        let shown_bytes: i64 = filtered_indices
+            .iter()
+            .map(|&i| effective_size(&self.apps[i], &self.extra_sizes).max(0))
+            .sum();
+
+        // Keyboard shortcuts (Ctrl+F, F5, Ctrl+A, Up/Down, Space, Delete, Esc)
+        if self.modal.is_none() && !self.history_modal_open && !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
+                self.focus_search = true;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::F5)) && !self.apps_loading {
+                self.refresh_apps();
+            }
+            if !show_hidden_tab && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::A)) {
+                for &idx in &filtered_indices {
+                    let id = &self.apps[idx].id;
+                    if !self.app_meta.is_protected(id) {
+                        self.selected_apps.insert(id.clone());
+                    }
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.selected_popover_open {
+                    self.selected_popover_open = false;
+                } else if self.focused_app_id.is_some() {
+                    self.focused_app_id = None;
+                } else {
+                    self.selected_apps.clear();
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !filtered_indices.is_empty() {
+                let cur_pos = self
+                    .focused_app_id
+                    .as_deref()
+                    .and_then(|fid| filtered_indices.iter().position(|&i| self.apps[i].id == fid));
+                let next_pos = cur_pos.map_or(0, |p| (p + 1).min(filtered_indices.len() - 1));
+                let nid = self.apps[filtered_indices[next_pos]].id.clone();
+                self.focused_app_id = Some(nid.clone());
+                self.scroll_to_app_id = Some(nid);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !filtered_indices.is_empty() {
+                let cur_pos = self
+                    .focused_app_id
+                    .as_deref()
+                    .and_then(|fid| filtered_indices.iter().position(|&i| self.apps[i].id == fid));
+                let prev_pos = cur_pos.map_or(0, |p| p.saturating_sub(1));
+                let pid = self.apps[filtered_indices[prev_pos]].id.clone();
+                self.focused_app_id = Some(pid.clone());
+                self.scroll_to_app_id = Some(pid);
+            }
+            if !show_hidden_tab && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                if let Some(fid) = self.focused_app_id.clone() {
+                    if !self.app_meta.is_protected(&fid) {
+                        if !self.selected_apps.remove(&fid) {
+                            self.selected_apps.insert(fid);
+                        }
+                    }
+                }
+            }
+            if !show_hidden_tab && ctx.input(|i| i.key_pressed(egui::Key::Delete)) && !self.selected_apps.is_empty() {
+                let chosen: Vec<AppEntry> = self
+                    .apps
+                    .iter()
+                    .filter(|a| self.selected_apps.contains(&a.id))
+                    .cloned()
+                    .collect();
+                self.open_uninstall_modal(chosen, self.config.default_silent, self.config.default_clean_junk);
+            }
+        }
+
+        // Zone 1: Status bar (bottom)
+        self.render_status_bar(ctx, filtered_indices.len(), shown_bytes);
+
+        // Zone 2: Collapsible filter sidebar (left)
+        let sb_out = ui_sidebar::show_sidebar(
+            ctx,
+            &mut self.filters,
+            &mut self.config.group_by,
+            Id::new("d4_main_search"),
+            &mut self.focus_search,
+            regex_invalid,
+            &self.apps,
+            &self.sources,
+            &self.app_meta,
+            show_hidden_tab,
+            &mut self.config.sidebar_width,
+            self.config.sidebar_collapsed,
+        );
+        if sb_out.layout_changed {
+            self.config.save();
+        }
+
+        // Zone 3: Animated slide-over Inspector (right, only when an app is focused)
+        let focused_app = self
+            .focused_app_id
+            .as_deref()
+            .and_then(|id| self.apps.iter().find(|a| a.id == id))
+            .cloned();
+        let focused_tex = focused_app.as_ref().and_then(|a| {
+            self.get_or_load_icon(ctx, &a.id, &a.icon_base64)
+        });
+        let insp_actions = ui_inspector::show_inspector(
+            ctx,
+            focused_app.as_ref(),
+            &self.sources,
+            &self.certs,
+            &self.extra_sizes,
+            &self.app_meta,
+            &mut self.inspector_draft,
+            focused_tex.as_ref(),
+            self.confirm_delete_reg_id.as_deref(),
+        );
+        self.handle_inspector_actions(ctx, insp_actions);
+
+        // Zone 4: Central Toolbar + Virtualized Table + Resizable Treemap
+        let t = theme::tokens_ctx(ctx);
+        let flat_rows: Vec<FlatRow> = build_flat_rows(
+            &self.apps,
+            &filtered_indices,
+            &self.sources,
+            &self.certs,
+            &self.extra_sizes,
+            self.config.group_by,
+            &self.collapsed_groups,
+        );
+        let startup_names: HashSet<String> = self
+            .startup_items
+            .iter()
+            .map(|s| s.program_name.to_lowercase())
+            .collect();
+
+        let sel_count = self.selected_apps.len();
+        let sel_bytes: i64 = self
+            .apps
+            .iter()
+            .filter(|a| self.selected_apps.contains(&a.id))
+            .map(|a| effective_size(a, &self.extra_sizes).max(0))
+            .sum();
+        let force_any = self.apps.iter().any(|a| {
+            self.selected_apps.contains(&a.id)
+                && force_uninstall_eligible(a, self.app_meta.is_protected(&a.id)).is_ok()
+        });
+
+        let mut table_actions = Vec::new();
+        let mut request_icons = Vec::new();
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(t.canvas).inner_margin(Margin::ZERO))
+            .show(ctx, |ui| {
+                // Compact D4LETE counts for toolbar strip
+                let store_cnt = self
+                    .apps
+                    .iter()
+                    .filter(|a| matches!(self.sources.get(&a.id), Some(AppSourceKind::Store)))
+                    .count();
+                let game_cnt = self
+                    .apps
+                    .iter()
+                    .filter(|a| self.sources.get(&a.id).is_some_and(|s| s.is_game()))
+                    .count();
+
+                // Toolbar
+                let anchor = ui_table::show_toolbar(
+                    ui,
+                    self.config.sidebar_collapsed,
+                    sel_count,
+                    sel_bytes,
+                    self.selected_popover_open,
+                    self.filters.has_active_narrowing(),
+                    self.apps_loading,
+                    force_any,
+                    show_hidden_tab,
+                    filtered_indices.len(),
+                    shown_bytes,
+                    store_cnt,
+                    game_cnt,
+                    &mut table_actions,
+                );
+                if let Some(a) = anchor {
+                    self.selected_popover_anchor = Some(a);
+                }
+
+                // Bottom Disk Footprint Treemap (only in Programs tab)
+                let treemap_reserve = if !show_hidden_tab {
+                    if self.config.treemap_collapsed {
+                        ui_treemap::TREEMAP_HEADER_HEIGHT + 12.0
+                    } else {
+                        self.config.treemap_height + ui_treemap::TREEMAP_HEADER_HEIGHT + 44.0
+                    }
+                } else {
+                    0.0
+                };
+
+                let table_h = (ui.available_height() - treemap_reserve).max(120.0);
+                ui.allocate_ui(vec2(ui.available_width(), table_h), |ui| {
+                    if self.apps_loading && self.apps.is_empty() {
+                        ui.centered_and_justified(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Carregando programas instalados...").color(t.text_muted));
+                            });
+                        });
+                    } else if let Some(err) = self.apps_error.clone() {
+                        if self.apps.is_empty() {
+                            ui.centered_and_justified(|ui| {
+                                Frame::NONE
+                                    .fill(t.surface)
+                                    .stroke(Stroke::new(1.0, t.danger_border))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::same(20))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(420.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                RichText::new("Falha ao carregar programas")
+                                                    .font(FontId::new(14.0, theme::semibold_family()))
+                                                    .color(t.danger),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.label(RichText::new(&err).size(11.5).color(t.text_muted));
+                                            ui.add_space(12.0);
+                                            if theme::primary_button(ui, "Tentar novamente").clicked() {
+                                                self.refresh_apps();
+                                            }
+                                        });
+                                    });
+                            });
+                        }
+                    } else {
+                        ui_table::show_table(
+                            ui,
+                            &self.apps,
+                            &flat_rows,
+                            &filtered_indices,
+                            &self.sources,
+                            &self.certs,
+                            &self.extra_sizes,
+                            &self.app_meta,
+                            &self.selected_apps,
+                            self.focused_app_id.as_deref(),
+                            self.sort_key,
+                            self.sort_asc,
+                            self.config.columns,
+                            self.config.classic_row_tint,
+                            &mut self.hover_sync,
+                            self.scroll_to_app_id.as_deref(),
+                            &startup_names,
+                            self.config.group_by,
+                            &self.collapsed_groups,
+                            show_hidden_tab,
+                            &self.textures,
+                            &mut request_icons,
+                            &mut table_actions,
+                        );
+                        self.scroll_to_app_id = None;
+                    }
+                });
+
+                // Disk Footprint Treemap strip
+                if !show_hidden_tab {
+                    let tm_out = ui_treemap::show_treemap(
+                        ui,
+                        &mut self.treemap_cache,
+                        &self.apps,
+                        &filtered_indices,
+                        &self.sources,
+                        &self.extra_sizes,
+                        self.focused_app_id.as_deref(),
+                        &mut self.hover_sync,
+                        &mut self.config.treemap_height,
+                        &mut self.config.treemap_collapsed,
+                        &mut self.config.treemap_scale,
+                        &mut self.config.treemap_hide_games,
+                    );
+                    if tm_out.changed {
+                        self.config.save();
+                    }
+                    if let Some(act) = tm_out.action {
+                        match act {
+                            TreemapAction::Focus(id) => {
+                                self.focused_app_id = Some(id.clone());
+                                self.scroll_to_app_id = Some(id);
+                            }
+                            TreemapAction::Toggle(id) => {
+                                if !self.app_meta.is_protected(&id) {
+                                    if !self.selected_apps.remove(&id) {
+                                        self.selected_apps.insert(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+        // Lazy decode icons requested for visible rows (capped per frame for smoothness)
+        for id in request_icons.into_iter().take(6) {
+            let b64 = self.apps.iter().find(|a| a.id == id).and_then(|a| a.icon_base64.clone());
+            if b64.is_some() {
+                let _ = self.get_or_load_icon(ctx, &id, &b64);
+            }
+        }
+
+        // Selected Apps Popover
+        if self.selected_popover_open {
+            if let Some(anchor) = self.selected_popover_anchor {
+                self.render_selected_popover(ctx, anchor);
+            }
+        }
+
+        self.handle_table_actions(ctx, table_actions, &filtered_indices);
+    }
+
+    fn handle_table_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: Vec<TableAction>,
+        filtered_indices: &[usize],
+    ) {
+        for act in actions {
+            match act {
+                TableAction::ToggleSidebar => {
+                    self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
+                    self.config.save();
+                }
+                TableAction::ToggleSelectedPopover => {
+                    self.selected_popover_open = !self.selected_popover_open;
+                }
+                TableAction::ClearFilters => {
+                    self.filters.reset_narrowing();
+                }
+                TableAction::Rescan => {
+                    self.refresh_apps();
+                }
+                TableAction::UninstallSelected => {
+                    let chosen: Vec<AppEntry> = self
+                        .apps
+                        .iter()
+                        .filter(|a| self.selected_apps.contains(&a.id))
+                        .cloned()
+                        .collect();
+                    self.open_uninstall_modal(chosen, self.config.default_silent, self.config.default_clean_junk);
+                }
+                TableAction::UninstallSelectedQuietly => {
+                    let chosen: Vec<AppEntry> = self
+                        .apps
+                        .iter()
+                        .filter(|a| self.selected_apps.contains(&a.id))
+                        .cloned()
+                        .collect();
+                    self.open_uninstall_modal(chosen, true, self.config.default_clean_junk);
+                }
+                TableAction::ForceUninstallSelected => {
+                    if let Some(app) = self
+                        .apps
+                        .iter()
+                        .find(|a| {
+                            self.selected_apps.contains(&a.id)
+                                && force_uninstall_eligible(a, self.app_meta.is_protected(&a.id)).is_ok()
+                        })
+                        .cloned()
+                    {
+                        self.open_force_uninstall(app);
+                    }
+                }
+                TableAction::ToggleSelection { id, extend } => {
+                    if extend {
+                        if let (Some(prev), Some(p1)) = (
+                            self.last_selected_id.as_deref(),
+                            filtered_indices.iter().position(|&i| self.apps[i].id == id),
+                        ) {
+                            if let Some(p0) = filtered_indices.iter().position(|&i| self.apps[i].id == prev) {
+                                let (lo, hi) = if p0 <= p1 { (p0, p1) } else { (p1, p0) };
+                                for &idx in &filtered_indices[lo..=hi] {
+                                    let rid = &self.apps[idx].id;
+                                    if !self.app_meta.is_protected(rid) {
+                                        self.selected_apps.insert(rid.clone());
+                                    }
+                                }
+                            }
+                        }
+                    } else if !self.selected_apps.remove(&id) {
+                        self.selected_apps.insert(id.clone());
+                    }
+                    self.last_selected_id = Some(id);
+                }
+                TableAction::SelectAllFiltered => {
+                    for &idx in filtered_indices {
+                        let id = &self.apps[idx].id;
+                        if !self.app_meta.is_protected(id) {
+                            self.selected_apps.insert(id.clone());
+                        }
+                    }
+                }
+                TableAction::DeselectVisible => {
+                    for &idx in filtered_indices {
+                        self.selected_apps.remove(&self.apps[idx].id);
+                    }
+                }
+                TableAction::Focus(id) => {
+                    self.focused_app_id = Some(id);
+                }
+                TableAction::ToggleGroup(key) => {
+                    if !self.collapsed_groups.remove(&key) {
+                        self.collapsed_groups.insert(key);
+                    }
+                }
+                TableAction::Sort(key) => {
+                    if self.sort_key == key {
+                        self.sort_asc = !self.sort_asc;
+                    } else {
+                        self.sort_key = key;
+                        self.sort_asc = !matches!(key, SortKey::Size | SortKey::InstallDate);
+                    }
+                }
+                TableAction::SetColumns(cols) => {
+                    self.config.columns = cols;
+                    self.config.save();
+                }
+                TableAction::UninstallOne(id) => {
+                    if let Some(a) = self.apps.iter().find(|x| x.id == id).cloned() {
+                        self.open_uninstall_modal(vec![a], false, self.config.default_clean_junk);
+                    }
+                }
+                TableAction::UninstallOneQuietly(id) => {
+                    if let Some(a) = self.apps.iter().find(|x| x.id == id).cloned() {
+                        self.open_uninstall_modal(vec![a], true, self.config.default_clean_junk);
+                    }
+                }
+                TableAction::ForceUninstallOne(id) => {
+                    if let Some(a) = self.apps.iter().find(|x| x.id == id).cloned() {
+                        self.open_force_uninstall(a);
+                    }
+                }
+                TableAction::ScanJunk(id) => {
+                    if let Some(a) = self.apps.iter().find(|x| x.id == id).cloned() {
+                        self.open_junk_only_modal(&a.display_name);
+                        self.start_junk_scan(vec![a.id]);
+                    }
+                }
+                TableAction::OpenFolder(path) => {
+                    let _ = hunter::open_in_explorer(&path);
+                }
+                TableAction::OpenRegedit(key) => {
+                    let bridge = Arc::clone(&self.bridge);
+                    let tx = self.bg_tx.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = bridge.call("open_reg_key", json!({ "path": key })) {
+                            let _ = tx.send(BgResult::Toast(e, true));
+                        }
+                    });
+                }
+                TableAction::VerifySignature(id) => {
+                    self.verify_single_signature(id);
+                }
+                TableAction::SearchWeb(q) => {
+                    enrichment::open_web_search(&q);
+                }
+                TableAction::ToggleProtect(id) => {
+                    let m = self.app_meta.get_mut(&id);
+                    m.protected = !m.protected;
+                    if m.protected {
+                        self.selected_apps.remove(&id);
+                    }
+                    let msg = if m.protected { "App protegido." } else { "Proteção removida." };
+                    self.app_meta.save();
+                    self.show_toast(msg, false);
+                }
+                TableAction::ToggleHide(id) => {
+                    let m = self.app_meta.get_mut(&id);
+                    m.hidden = !m.hidden;
+                    if m.hidden {
+                        self.selected_apps.remove(&id);
+                        if self.focused_app_id.as_deref() == Some(&id) {
+                            self.focused_app_id = None;
+                        }
+                    }
+                    let msg = if m.hidden { "Movido para a aba Ocultos." } else { "App reexibido em Programas." };
+                    self.app_meta.save();
+                    self.show_toast(msg, false);
+                }
+                TableAction::Copy(txt) => {
+                    ctx.copy_text(txt);
+                    self.show_toast("Copiado para a área de transferência.", false);
+                }
+            }
+        }
+    }
+
+    fn handle_inspector_actions(&mut self, ctx: &egui::Context, actions: Vec<InspectorAction>) {
+        for act in actions {
+            match act {
+                InspectorAction::Close => self.focused_app_id = None,
+                InspectorAction::Uninstall(id) => {
+                    if let Some(a) = self.apps.iter().find(|x| x.id == id).cloned() {
+                        self.open_uninstall_modal(vec![a], false, self.config.default_clean_junk);
+                    }
+                }
+                InspectorAction::UninstallQuietly(id) => {
+                    if let Some(a) = self.apps.iter().find(|x| x.id == id).cloned() {
+                        self.open_uninstall_modal(vec![a], true, self.config.default_clean_junk);
+                    }
+                }
+                InspectorAction::ForceUninstall(id) => {
+                    if let Some(a) = self.apps.iter().find(|x| x.id == id).cloned() {
+                        self.open_force_uninstall(a);
+                    }
+                }
+                InspectorAction::ScanJunk(id) => {
+                    if let Some(a) = self.apps.iter().find(|x| x.id == id).cloned() {
+                        self.open_junk_only_modal(&a.display_name);
+                        self.start_junk_scan(vec![a.id]);
+                    }
+                }
+                InspectorAction::Modify(id) => {
+                    let bridge = Arc::clone(&self.bridge);
+                    let tx = self.bg_tx.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = bridge.call("modify_app", json!({ "id": id })) {
+                            let _ = tx.send(BgResult::Toast(e, true));
+                        }
+                    });
+                }
+                InspectorAction::OpenFolder(p) => {
+                    let _ = hunter::open_in_explorer(&p);
+                }
+                InspectorAction::OpenRegedit(k) => {
+                    let bridge = Arc::clone(&self.bridge);
+                    let tx = self.bg_tx.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = bridge.call("open_reg_key", json!({ "path": k })) {
+                            let _ = tx.send(BgResult::Toast(e, true));
+                        }
+                    });
+                }
+                InspectorAction::DeleteRegEntry(id) => {
+                    if self.confirm_delete_reg_id.as_deref() == Some(&id) {
+                        let bridge = Arc::clone(&self.bridge);
+                        let tx = self.bg_tx.clone();
+                        std::thread::spawn(move || {
+                            let res = bridge.call("delete_reg_entry", json!({ "id": id })).map(|_| ());
+                            let _ = tx.send(BgResult::RegEntryDeleted(id, res));
+                        });
+                    } else {
+                        self.confirm_delete_reg_id = Some(id);
+                    }
+                }
+                InspectorAction::VerifySignature(id) => {
+                    self.verify_single_signature(id);
+                }
+                InspectorAction::SearchWeb(q) => {
+                    enrichment::open_web_search(&q);
+                }
+                InspectorAction::Copy(txt) => {
+                    ctx.copy_text(txt);
+                    self.show_toast("Copiado para a área de transferência.", false);
+                }
+                InspectorAction::ToggleProtect(id) => {
+                    let m = self.app_meta.get_mut(&id);
+                    m.protected = !m.protected;
+                    if m.protected {
+                        self.selected_apps.remove(&id);
+                    }
+                    self.app_meta.save();
+                }
+                InspectorAction::ToggleHide(id) => {
+                    let m = self.app_meta.get_mut(&id);
+                    m.hidden = !m.hidden;
+                    if m.hidden {
+                        self.selected_apps.remove(&id);
+                        self.focused_app_id = None;
+                    }
+                    self.app_meta.save();
+                }
+                InspectorAction::ToggleTag(id, tag) => {
+                    let m = self.app_meta.get_mut(&id);
+                    if !m.tags.remove(&tag) {
+                        m.tags.insert(tag);
+                    }
+                    self.app_meta.save();
+                }
+                InspectorAction::SaveNote(id, note) => {
+                    self.app_meta.get_mut(&id).note = note;
+                    self.app_meta.save();
+                }
+                InspectorAction::SaveQuietOverride(id, text) => {
+                    self.app_meta.get_mut(&id).quiet_override = text;
+                    self.app_meta.save();
+                    self.show_toast("Flags silenciosas salvas.", false);
+                }
+            }
+        }
+    }
+
+    fn render_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let t = theme::tokens(ui);
         ui.vertical(|ui| {
-            ui.label(RichText::new("Configurações").size(20.0).strong().color(Color32::WHITE));
             ui.label(
-                RichText::new(
-                    "Personalize segurança, limpeza em 2 etapas, restauração do sistema e escopo da lista.",
-                )
-                .size(12.0)
-                .color(theme::TEXT_MUTED),
+                RichText::new("Configurações")
+                    .font(FontId::new(18.0, theme::semibold_family()))
+                    .color(t.text),
+            );
+            ui.label(
+                RichText::new("Aparência, pastas portáteis, segurança, restauração e limpeza em 2 etapas.")
+                    .size(12.0)
+                    .color(t.text_muted),
             );
             ui.add_space(10.0);
 
             ScrollArea::vertical()
-                .id_salt("settings_scroll_v3")
+                .id_salt("settings_scroll_v4")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        let mut changed = false;
+                    let mut changed = false;
 
-                        ui.label(
-                            RichText::new("INICIALIZAÇÃO DO WINDOWS")
-                                .font(FontId::monospace(10.0))
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(4.0);
-
-                        Frame::NONE
-                            .fill(theme::BG_PANEL)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(16, 12))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let desc_w = (ui.available_width() - 90.0).max(200.0);
-                                Self::settings_toggle_row(
-                                    ui,
-                                    desc_w,
-                                    "Mostrar itens ocultos na Inicialização (fora do Gerenciador de Tarefas)",
-                                    "Por padrão, exibe apenas os aplicativos da aba 'Aplicativos de inicialização' do Gerenciador de Tarefas. Ative para ver também Tarefas Agendadas e Serviços em segundo plano.",
-                                    &mut self.config.show_hidden_startup,
-                                    &mut changed,
-                                );
-                            });
-
-                        ui.add_space(12.0);
-
-                        ui.label(
-                            RichText::new("SEGURANÇA E RESTAURAÇÃO")
-                                .font(FontId::monospace(10.0))
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(4.0);
-
-                        Frame::NONE
-                            .fill(theme::BG_PANEL)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(16, 12))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let desc_w = (ui.available_width() - 160.0).max(200.0);
+                    // Aparência
+                    ui_widgets::section_label(ui, "APARÊNCIA");
+                    ui.add_space(4.0);
+                    Frame::NONE
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0, t.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let desc_w = (ui.available_width() - 220.0).max(180.0);
+                            ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
-                                    Self::settings_toggle_row(
-                                        ui,
-                                        desc_w,
-                                        "Ponto de Restauração Automático",
-                                        "Opcional: cria um ponto de restauração do Windows automaticamente antes de desinstalar (requer Administrador).",
-                                        &mut self.config.auto_restore_point,
-                                        &mut changed,
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-
-                                    Self::settings_toggle_row(
-                                        ui,
-                                        desc_w,
-                                        "Backup automático do Registro (.reg)",
-                                        "Exporta chaves do Registro para Documentos\\D4LETE Backups antes de remover entradas residuais.",
-                                        &mut self.config.backup_registry_by_default,
-                                        &mut changed,
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-
-                                    Self::settings_toggle_row(
-                                        ui,
-                                        desc_w,
-                                        "Enviar arquivos removidos para a Lixeira",
-                                        "Envia arquivos e pastas limpos na Etapa 1 para a Lixeira em vez de excluir permanentemente.",
-                                        &mut self.config.send_to_recycle_bin,
-                                        &mut changed,
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.set_max_width(desc_w);
-                                            ui.label(
-                                                RichText::new("Criar Ponto de Restauração Manual")
-                                                    .size(13.0)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            );
-                                            ui.label(
-                                                RichText::new("Salva o estado atual do sistema agora mesmo.")
-                                                    .size(11.5)
-                                                    .color(theme::TEXT_MUTED),
-                                            );
-                                        });
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if self.creating_restore_point {
-                                                ui.spinner();
-                                            } else if theme::primary_button(ui, "Criar Ponto Agora")
-                                                .on_hover_text("Cria imediatamente um Ponto de Restauração do Windows para segurança.")
-                                                .clicked()
-                                            {
-                                                self.create_manual_restore_point();
-                                            }
-                                        });
-                                    });
+                                    ui.set_max_width(desc_w);
+                                    ui.label(RichText::new("Tema da Interface").font(FontId::new(12.5, theme::semibold_family())).color(t.text));
+                                    ui.label(RichText::new("Escolha entre Obsidian Black (D4LETE), Graphite & Emerald, Silver Light ou seguir o Windows.").size(11.5).color(t.text_muted));
                                 });
-                            });
-
-                        ui.add_space(12.0);
-
-                        ui.label(
-                            RichText::new("PADRÕES DE DESINSTALAÇÃO E LIMPEZA")
-                                .font(FontId::monospace(10.0))
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(4.0);
-
-                        Frame::NONE
-                            .fill(theme::BG_PANEL)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(16, 12))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let desc_w = (ui.available_width() - 90.0).max(200.0);
-                                ui.vertical(|ui| {
-                                    Self::settings_toggle_row(
-                                        ui,
-                                        desc_w,
-                                        "Varrer e limpar sobras em 2 etapas por padrão",
-                                        "Procura arquivos restantes (Etapa 1) e entradas do Registro (Etapa 2) após desinstalar.",
-                                        &mut self.config.default_clean_junk,
-                                        &mut changed,
-                                    );
-                                    if changed {
-                                        self.bulk_clean_junk = self.config.default_clean_junk;
-                                    }
-
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-
-                                    let before_silent = self.config.default_silent;
-                                    Self::settings_toggle_row(
-                                        ui,
-                                        desc_w,
-                                        "Modo Silencioso por padrão",
-                                        "Prefere desinstalação automática sem janelas quando suportada.",
-                                        &mut self.config.default_silent,
-                                        &mut changed,
-                                    );
-                                    if self.config.default_silent != before_silent {
-                                        self.bulk_silent = self.config.default_silent;
-                                    }
-
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-
-                                    Self::settings_toggle_row(
-                                        ui,
-                                        desc_w,
-                                        "Ordenação inteligente na fila de remoção",
-                                        "Executa desinstaladores complexos antes de limpezas simples e prioriza pacotes MSI.",
-                                        &mut self.config.intelligent_sort_by_default,
-                                        &mut changed,
-                                    );
-
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-
-                                    Self::settings_toggle_row(
-                                        ui,
-                                        desc_w,
-                                        "Tentar modo normal se silencioso falhar",
-                                        "Abre automaticamente o desinstalador interativo caso o comando silencioso falhe.",
-                                        &mut self.config.retry_failed_quiet,
-                                        &mut changed,
-                                    );
-
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.set_max_width(desc_w);
-                                            ui.label(
-                                                RichText::new("Modo de limpeza padrão")
-                                                    .size(13.0)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            );
-                                            ui.label(
-                                                RichText::new(
-                                                    "Define quais sobras aparecem e vêm marcadas após a desinstalação.",
-                                                )
-                                                .size(11.5)
-                                                .color(theme::TEXT_MUTED),
-                                            );
-                                        });
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    egui::ComboBox::from_id_salt("settings_theme_combo")
+                                        .width(190.0)
+                                        .selected_text(self.config.theme_mode.full_label())
+                                        .show_ui(ui, |ui| {
                                             for mode in [
-                                                JunkCleanMode::Avancado,
-                                                JunkCleanMode::Moderado,
-                                                JunkCleanMode::Seguro,
+                                                ThemeMode::Obsidian,
+                                                ThemeMode::Graphite,
+                                                ThemeMode::SilverLight,
+                                                ThemeMode::System,
                                             ] {
-                                                if theme::labeled_radio(
-                                                    ui,
-                                                    self.config.default_clean_mode == mode,
-                                                    mode.accent(),
-                                                    mode.label(),
-                                                )
-                                                .on_hover_text(mode.long_desc())
-                                                .clicked()
-                                                {
-                                                    self.config.default_clean_mode = mode;
+                                                if ui.selectable_value(&mut self.config.theme_mode, mode, mode.full_label()).changed() {
+                                                    theme::apply_theme(ctx, mode);
                                                     changed = true;
                                                 }
                                             }
                                         });
-                                    });
                                 });
                             });
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            Self::settings_toggle_row(
+                                ui, desc_w,
+                                "Coloração clássica de linhas (estilo BCU)",
+                                "Aplica fundo colorido suave em toda a linha de acordo com o status (assinado, órfão, inválido, protegido).",
+                                &mut self.config.classic_row_tint,
+                                &mut changed,
+                            );
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            Self::settings_toggle_row(
+                                ui, desc_w,
+                                "Som ao concluir fila de desinstalação",
+                                "Toca um alerta discreto do Windows e pisca a barra de tarefas ao finalizar.",
+                                &mut self.config.completion_sound,
+                                &mut changed,
+                            );
+                        });
 
-                        ui.add_space(12.0);
-
-                        ui.label(
-                            RichText::new("ESCOPO DA LISTA DE PROGRAMAS")
-                                .font(FontId::monospace(10.0))
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(4.0);
-
-                        Frame::NONE
-                            .fill(theme::BG_PANEL)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(16, 12))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let desc_w = (ui.available_width() - 90.0).max(200.0);
-                                let mut scope_changed = false;
-                                ui.vertical(|ui| {
-                                    Self::settings_toggle_row(
-                                        ui,
-                                        desc_w,
-                                        "Exibir componentes do sistema ao abrir",
-                                        "Inclui componentes internos na lista principal.",
-                                        &mut self.config.show_system_by_default,
-                                        &mut scope_changed,
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-                                    Self::settings_toggle_row(
-                                        ui,
-                                        desc_w,
-                                        "Incluir Recursos do Windows",
-                                        "Lista recursos opcionais do sistema na aba Programas.",
-                                        &mut self.config.scan_win_features,
-                                        &mut scope_changed,
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(10.0);
-                                    Self::settings_toggle_row(
-                                        ui,
-                                        desc_w,
-                                        "Incluir Atualizações do Windows",
-                                        "Lista pacotes KB e atualizações instaladas.",
-                                        &mut self.config.scan_win_updates,
-                                        &mut scope_changed,
-                                    );
-                                });
-                                if scope_changed {
-                                    self.include_system = self.config.show_system_by_default;
-                                    changed = true;
-                                    self.refresh_apps();
-                                }
-                            });
-
-                        ui.add_space(12.0);
-
-                        ui.label(
-                            RichText::new("ATALHOS DE TECLADO")
-                                .font(FontId::monospace(10.0))
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(4.0);
-
-                        Frame::NONE
-                            .fill(theme::BG_PANEL)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(16, 12))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let shortcuts = [
-                                    ("Ctrl + A", "Selecionar todos os programas visíveis"),
-                                    ("Esc", "Limpar seleção atual / sair do Modo de Caça"),
-                                    ("F5", "Atualizar lista de programas"),
-                                    ("Arrastar Mira", "Aponte sobre janela ou atalho e solte para analisar"),
-                                ];
-                                ui.vertical(|ui| {
-                                    for (k, desc) in shortcuts {
-                                        ui.horizontal(|ui| {
-                                            Frame::NONE
-                                                .fill(theme::BG_CARD)
-                                                .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                                                .corner_radius(CornerRadius::same(5))
-                                                .inner_margin(Margin::symmetric(8, 3))
-                                                .show(ui, |ui| {
-                                                    ui.set_min_width(92.0);
-                                                    ui.label(
-                                                        RichText::new(k)
-                                                            .font(FontId::monospace(10.5))
-                                                            .strong()
-                                                            .color(Color32::WHITE),
-                                                    );
-                                                });
-                                            ui.add_space(6.0);
-                                            ui.label(
-                                                RichText::new(desc)
-                                                    .size(12.0)
-                                                    .color(theme::TEXT_SILVER),
-                                            );
+                    ui.add_space(12.0);
+                    ui_widgets::section_label(ui, "PASTAS DE APLICATIVOS PORTÁTEIS");
+                    ui.add_space(4.0);
+                    Frame::NONE
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0, t.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let mut remove_idx: Option<usize> = None;
+                            if self.config.portable_folders.is_empty() {
+                                ui.label(RichText::new("Nenhuma pasta portátil configurada.").size(11.5).color(t.text_muted));
+                            } else {
+                                for (i, folder) in self.config.portable_folders.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(folder).monospace().size(11.5).color(t.text));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if theme::danger_button(ui, "Remover").clicked() {
+                                                remove_idx = Some(i);
+                                            }
                                         });
-                                        ui.add_space(4.0);
+                                    });
+                                }
+                            }
+                            if let Some(i) = remove_idx {
+                                self.config.portable_folders.remove(i);
+                                changed = true;
+                                self.refresh_apps();
+                            }
+                            ui.add_space(6.0);
+                            if theme::secondary_button(ui, "Adicionar Pasta Portátil...").clicked() {
+                                let bridge = Arc::clone(&self.bridge);
+                                let tx = self.bg_tx.clone();
+                                std::thread::spawn(move || {
+                                    if let Ok(v) = bridge.call("pick_folder", json!({ "title": "Selecionar pasta com apps portáteis" })) {
+                                        if let Some(p) = v.get("path").and_then(|s| s.as_str()) {
+                                            if !p.is_empty() {
+                                                let _ = tx.send(BgResult::PortableFolderPicked(p.to_string()));
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        });
+
+                    ui.add_space(12.0);
+                    ui_widgets::section_label(ui, "SEGURANÇA E RESTAURAÇÃO");
+                    ui.add_space(4.0);
+                    Frame::NONE
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0, t.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let desc_w = (ui.available_width() - 160.0).max(200.0);
+                            Self::settings_toggle_row(
+                                ui, desc_w,
+                                "Ponto de Restauração Automático",
+                                "Cria um ponto de restauração antes de desinstalar (requer Admin).",
+                                &mut self.config.auto_restore_point,
+                                &mut changed,
+                            );
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            Self::settings_toggle_row(
+                                ui, desc_w,
+                                "Backup automático do Registro (.reg)",
+                                "Exporta chaves antes de remover sobras residuais.",
+                                &mut self.config.backup_registry_by_default,
+                                &mut changed,
+                            );
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            Self::settings_toggle_row(
+                                ui, desc_w,
+                                "Enviar arquivos removidos para a Lixeira",
+                                "Move arquivos limpos para a Lixeira em vez de excluir permanentemente.",
+                                &mut self.config.send_to_recycle_bin,
+                                &mut changed,
+                            );
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            Self::settings_toggle_row(
+                                ui, desc_w,
+                                "Mostrar itens ocultos na Inicialização",
+                                "Exibe Tarefas Agendadas e Serviços além dos itens do Gerenciador de Tarefas.",
+                                &mut self.config.show_hidden_startup,
+                                &mut changed,
+                            );
+                        });
+
+                    ui.add_space(12.0);
+                    ui_widgets::section_label(ui, "PADRÕES DE LIMPEZA");
+                    ui.add_space(4.0);
+                    Frame::NONE
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0, t.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let desc_w = (ui.available_width() - 160.0).max(200.0);
+                            Self::settings_toggle_row(
+                                ui, desc_w,
+                                "Modo Silencioso por padrão",
+                                "Prefere desinstalação automática sem janelas quando suportada.",
+                                &mut self.config.default_silent,
+                                &mut changed,
+                            );
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(desc_w);
+                                    ui.label(RichText::new("Nível de limpeza padrão").font(FontId::new(12.5, theme::semibold_family())).color(t.text));
+                                    ui.label(RichText::new("Define quais sobras vêm marcadas após desinstalar.").size(11.5).color(t.text_muted));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    for mode in [JunkCleanMode::Avancado, JunkCleanMode::Moderado, JunkCleanMode::Seguro] {
+                                        if theme::labeled_radio(ui, self.config.default_clean_mode == mode, mode.accent(), mode.label()).clicked() {
+                                            self.config.default_clean_mode = mode;
+                                            changed = true;
+                                        }
                                     }
                                 });
                             });
+                        });
 
-                        if changed {
-                            self.config.save();
-                            self.show_toast("Configurações salvas.", false);
-                        }
-                    });
+                    if changed {
+                        self.config.save();
+                        self.show_toast("Configurações salvas.", false);
+                    }
                 });
         });
     }
@@ -3847,270 +2516,45 @@ impl D4leteApp {
         }
     }
 
-    fn seed_audit_junk(&mut self) {
-        if let Some(ref mut m) = self.modal {
-            m.junk = vec![
-                JunkItem {
-                    id: "f1".into(),
-                    name: r"C:\Program Files\ExampleApplication\Cache\ShaderCache".into(),
-                    category: "Pasta de Instalação".into(),
-                    kind: "folder".into(),
-                    sub_kind: "folder".into(),
-                    confidence: "VeryGood".into(),
-                    confidence_raw: 8,
-                    confidence_reasons: vec!["+4: Conexão explícita".into(), "+4: Nome corresponde".into()],
-                    size_bytes: 145_200_000,
-                    modified: "04/12/2026 18:42".into(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: true,
-                },
-                JunkItem {
-                    id: "f2".into(),
-                    name: r"C:\Users\Daniel\AppData\Roaming\ExampleApplication\settings.json".into(),
-                    category: "AppData".into(),
-                    kind: "file".into(),
-                    sub_kind: "file".into(),
-                    confidence: "Good".into(),
-                    confidence_raw: 4,
-                    confidence_reasons: vec!["+4: Criador correspondente".into()],
-                    size_bytes: 28_400,
-                    modified: "08/12/2026 11:07".into(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: true,
-                },
-                JunkItem {
-                    id: "f3".into(),
-                    name: r"C:\ProgramData\SharedPublisherData\telemetry.db".into(),
-                    category: "ProgramData".into(),
-                    kind: "file".into(),
-                    sub_kind: "file".into(),
-                    confidence: "Questionable".into(),
-                    confidence_raw: 1,
-                    confidence_reasons: vec!["+1: Pasta compartilhada".into()],
-                    size_bytes: 4_120_000,
-                    modified: "24/11/2026 09:31".into(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: false,
-                },
-                JunkItem {
-                    id: "f4".into(),
-                    name: r"C:\Users\Daniel\Documents\SharedProjects\legacy_cache.dat".into(),
-                    category: "Documentos".into(),
-                    kind: "file".into(),
-                    sub_kind: "file".into(),
-                    confidence: "Bad".into(),
-                    confidence_raw: -3,
-                    confidence_reasons: vec!["-3: Pasta pessoal compartilhada".into()],
-                    size_bytes: 1_240_000,
-                    modified: "02/10/2026 21:18".into(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: false,
-                },
-                JunkItem {
-                    id: "f5".into(),
-                    name: r"C:\Users\Daniel\AppData\Local\ExampleApplication\Crashpad\reports".into(),
-                    category: "AppData Local".into(),
-                    kind: "folder".into(),
-                    sub_kind: "folder".into(),
-                    confidence: "Good".into(),
-                    confidence_raw: 3,
-                    confidence_reasons: vec!["+3: Pasta de dados do produto".into()],
-                    size_bytes: 18_940_000,
-                    modified: "10/12/2026 15:55".into(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: true,
-                },
-                JunkItem {
-                    id: "r1".into(),
-                    name: r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{A92DAB39-4E2C-4304-9AB6-BC44E68B55E2}".into(),
-                    category: "Chave de Desinstalador".into(),
-                    kind: "registry".into(),
-                    sub_kind: "reg_key".into(),
-                    confidence: "VeryGood".into(),
-                    confidence_raw: 12,
-                    confidence_reasons: vec!["+12: Chave do desinstalador".into()],
-                    size_bytes: 0,
-                    modified: String::new(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: true,
-                },
-                JunkItem {
-                    id: "r2".into(),
-                    name: r"HKEY_CURRENT_USER\Software\ExampleApplication => LastSession".into(),
-                    category: "Software (HKCU)".into(),
-                    kind: "registry".into(),
-                    sub_kind: "reg_value".into(),
-                    confidence: "Good".into(),
-                    confidence_raw: 5,
-                    confidence_reasons: vec!["+5: Produto correspondente".into()],
-                    size_bytes: 0,
-                    modified: String::new(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: true,
-                },
-                JunkItem {
-                    id: "r3".into(),
-                    name: r"HKEY_CURRENT_USER\Software\ExampleApplication\Settings".into(),
-                    category: "Software (HKCU)".into(),
-                    kind: "registry".into(),
-                    sub_kind: "reg_key".into(),
-                    confidence: "VeryGood".into(),
-                    confidence_raw: 9,
-                    confidence_reasons: vec!["+9: Chave do produto".into()],
-                    size_bytes: 0,
-                    modified: String::new(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: true,
-                },
-                JunkItem {
-                    id: "r4".into(),
-                    name: r"HKEY_CURRENT_USER\Software\ExampleApplication\Settings => Theme".into(),
-                    category: "Software (HKCU)".into(),
-                    kind: "registry".into(),
-                    sub_kind: "reg_value".into(),
-                    confidence: "Questionable".into(),
-                    confidence_raw: 2,
-                    confidence_reasons: vec!["+2: Valor de configuração".into()],
-                    size_bytes: 0,
-                    modified: String::new(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: false,
-                },
-                JunkItem {
-                    id: "r5".into(),
-                    name: r"HKEY_LOCAL_MACHINE\SOFTWARE\ExampleApplication".into(),
-                    category: "Software (HKLM)".into(),
-                    kind: "registry".into(),
-                    sub_kind: "reg_key".into(),
-                    confidence: "Good".into(),
-                    confidence_raw: 6,
-                    confidence_reasons: vec!["+6: Fabricante corresponde".into()],
-                    size_bytes: 0,
-                    modified: String::new(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: true,
-                },
-                JunkItem {
-                    id: "r6".into(),
-                    name: r"HKEY_LOCAL_MACHINE\SOFTWARE\ExampleApplication => InstallPath".into(),
-                    category: "Software (HKLM)".into(),
-                    kind: "registry".into(),
-                    sub_kind: "reg_value".into(),
-                    confidence: "Bad".into(),
-                    confidence_raw: -2,
-                    confidence_reasons: vec!["-2: Valor compartilhado".into()],
-                    size_bytes: 0,
-                    modified: String::new(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: false,
-                },
-                JunkItem {
-                    id: "r7".into(),
-                    name: r"HKEY_CURRENT_USER\Software\ExampleApplication\Cache".into(),
-                    category: "Software (HKCU)".into(),
-                    kind: "registry".into(),
-                    sub_kind: "reg_key".into(),
-                    confidence: "VeryGood".into(),
-                    confidence_raw: 8,
-                    confidence_reasons: vec!["+8: Pasta de cache do produto".into()],
-                    size_bytes: 0,
-                    modified: String::new(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: true,
-                },
-                JunkItem {
-                    id: "r8".into(),
-                    name: r"HKEY_CURRENT_USER\Software\ExampleApplication\Cache => Version".into(),
-                    category: "Software (HKCU)".into(),
-                    kind: "registry".into(),
-                    sub_kind: "reg_value".into(),
-                    confidence: "Unknown".into(),
-                    confidence_raw: 0,
-                    confidence_reasons: Vec::new(),
-                    size_bytes: 0,
-                    modified: String::new(),
-                    app_name: "Exemplo App".into(),
-                    details: String::new(),
-                    recommended: false,
-                },
-            ];
-            m.selected_junk = ["f1", "f2", "f5", "r1", "r2", "r3", "r5", "r7"]
-                .into_iter()
-                .map(|s| s.to_string())
-                .collect();
-            m.reg_focused_path =
-                r"HKEY_CURRENT_USER\Software\ExampleApplication\Settings".into();
-        }
-    }
-
     fn seed_audit_hunter_resolved(&mut self) {
-        let sample_app = self.apps.first().cloned();
-        self.hunter_manual_path = r"C:\Users\Public\Desktop\Discord.lnk".into();
-        self.hunter_target = Some(HunterTargetInfo {
-            kind: HunterRawKind::DesktopIcon,
-            pid: 0,
-            process_name: "Atalho da Área de Trabalho".into(),
-            exe_path: String::new(),
-            window_title: "Discord".into(),
-            desktop_icon_name: Some("Discord".into()),
-            is_critical_system: false,
-        });
+        let matched = self.apps.iter().find(|a| a.display_name.to_lowercase().contains("chrome")).cloned().or_else(|| self.apps.first().cloned());
+        let company = matched.as_ref().map(|a| a.publisher.clone()).unwrap_or_else(|| "Google LLC".into());
+        let title = matched.as_ref().map(|a| a.display_name.clone()).unwrap_or_else(|| "Google Chrome".into());
         self.hunter_resolved = Some(HunterResolvedTarget {
-            display_title: "Discord".into(),
-            origin_kind: "shortcut_lnk".into(),
-            origin_label: "Atalho (.lnk)".into(),
-            shortcut_path: r"C:\Users\Public\Desktop\Discord.lnk".into(),
-            shortcut_location_label: "Área de Trabalho (Pública)".into(),
-            target_path: r"C:\Users\Daniel\AppData\Local\Discord\Update.exe".into(),
-            arguments: "--processStart Discord.exe".into(),
-            working_directory: r"C:\Users\Daniel\AppData\Local\Discord\app-1.0.9163".into(),
+            display_title: title.clone(),
+            origin_kind: "window".into(),
+            origin_label: "Janela ativa".into(),
+            shortcut_path: String::new(),
+            shortcut_location_label: String::new(),
+            target_path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+            arguments: String::new(),
+            working_directory: String::new(),
             url_target: String::new(),
-            install_dir: r"C:\Users\Daniel\AppData\Local\Discord".into(),
+            install_dir: r"C:\Program Files\Google\Chrome\Application".into(),
             can_clean_folder: true,
-            company_name: "Discord Inc.".into(),
-            product_name: "Discord".into(),
-            file_description: "Discord".into(),
-            file_version: "1.0.9163".into(),
-            icon_base64: sample_app.as_ref().and_then(|a| a.icon_base64.clone()),
-            matched_app: sample_app,
+            company_name: company,
+            product_name: title,
+            file_description: String::new(),
+            file_version: "131.0".into(),
+            icon_base64: matched.as_ref().and_then(|a| a.icon_base64.clone()),
+            matched_app: matched,
             startup_entries: Vec::new(),
-            running_processes: vec![crate::bridge::RunningProcessInfo {
-                pid: 18420,
-                name: "Discord".into(),
-                exe_path: r"C:\Users\Daniel\AppData\Local\Discord\app-1.0.9163\Discord.exe".into(),
+            running_processes: vec![bridge::RunningProcessInfo {
+                pid: 4820,
+                name: "chrome".into(),
+                exe_path: String::new(),
             }],
         });
     }
 
     fn drive_ui_audit(&mut self, ctx: &egui::Context) {
-        if self.audit.is_none() {
-            return;
-        }
-
-        let mut received_shot: Option<Arc<ColorImage>> = None;
-        ctx.input(|i| {
-            for ev in &i.events {
-                if let egui::Event::Screenshot { image, .. } = ev {
-                    received_shot = Some(Arc::clone(image));
-                }
-            }
+        let shot_event = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
         });
-
-        ctx.request_repaint_after(Duration::from_millis(50));
-
-        if let Some(img) = received_shot {
+        if let Some(img) = shot_event {
             if let Some(ref mut audit) = self.audit {
                 if audit.waiting_shot {
                     let path = audit.out_dir.join(&audit.pending_name);
@@ -4125,7 +2569,7 @@ impl D4leteApp {
                     }
                     audit.waiting_shot = false;
                     audit.step += 1;
-                    audit.step_ready_at = Instant::now() + Duration::from_millis(300);
+                    audit.step_ready_at = Instant::now() + Duration::from_millis(280);
                 }
             }
         }
@@ -4134,141 +2578,94 @@ impl D4leteApp {
             let a = self.audit.as_ref().unwrap();
             (a.waiting_shot, a.step_ready_at, a.step)
         };
-
-        if waiting_shot {
-            return;
-        }
-
-        if self.apps_loading || self.startup_loading || self.win_scanning || self.browser_scanning
-        {
-            if let Some(ref mut a) = self.audit {
-                a.step_ready_at = Instant::now() + Duration::from_millis(350);
-            }
-            return;
-        }
-
-        if Instant::now() < ready_at {
+        if waiting_shot || self.apps_loading || self.startup_loading || self.win_scanning || Instant::now() < ready_at {
             return;
         }
 
         match step {
-            0 => self.request_audit_shot(ctx, "01_programs_rich.png"),
-            1 => {
-                self.selected_apps.clear();
+            0 => {
+                // Seed realistic cert statuses for visual preview
+                for (i, a) in self.apps.iter().enumerate() {
+                    self.certs.insert(
+                        a.id.clone(),
+                        if i % 5 == 0 { CertStatus::Unsigned } else { CertStatus::Signed(None) },
+                    );
+                }
+                self.focused_app_id = self.apps.get(1).map(|a| a.id.clone());
+                self.config.theme_mode = ThemeMode::Obsidian;
+                theme::apply_theme(ctx, ThemeMode::Obsidian);
+                self.advance_audit_step(350);
+            }
+            1 => self.request_audit_shot(ctx, "01_programs_obsidian.png"),
+            2 => {
+                self.config.theme_mode = ThemeMode::Graphite;
+                theme::apply_theme(ctx, ThemeMode::Graphite);
+                self.advance_audit_step(300);
+            }
+            3 => self.request_audit_shot(ctx, "02_programs_graphite.png"),
+            4 => {
+                self.config.theme_mode = ThemeMode::SilverLight;
+                theme::apply_theme(ctx, ThemeMode::SilverLight);
+                self.advance_audit_step(300);
+            }
+            5 => self.request_audit_shot(ctx, "03_programs_silver_light.png"),
+            6 => {
+                self.config.theme_mode = ThemeMode::Obsidian;
+                theme::apply_theme(ctx, ThemeMode::Obsidian);
+                self.config.group_by = GroupBy::Source;
+                self.focused_app_id = None;
                 for a in self.apps.iter().take(3) {
                     self.selected_apps.insert(a.id.clone());
                 }
-                self.advance_audit_step(250);
+                self.selected_popover_open = true;
+                self.advance_audit_step(350);
             }
-            2 => self.request_audit_shot(ctx, "02_programs_bulk_selected.png"),
-            3 => {
-                self.selected_apps.clear();
-                self.app_search = "Adobe".into();
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(960.0, 620.0)));
+            7 => self.request_audit_shot(ctx, "04_programs_grouped_selected.png"),
+            8 => {
+                self.selected_popover_open = false;
+                self.config.group_by = GroupBy::None;
+                self.section = Section::Startup;
+                self.advance_audit_step(300);
+            }
+            9 => self.request_audit_shot(ctx, "05_startup_manager.png"),
+            10 => {
+                self.section = Section::WinCleaner;
+                self.start_win_scan();
                 self.advance_audit_step(450);
             }
-            4 => self.request_audit_shot(ctx, "03_programs_minsize_960x620.png"),
-            5 => {
-                self.app_search.clear();
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(1220.0, 770.0)));
-                let targets: Vec<AppEntry> = self.apps.iter().take(2).cloned().collect();
-                self.open_uninstall_modal(targets, true, true);
-                if let Some(ref mut m) = self.modal {
-                    m.preflight_loading = false;
-                    m.preflight = Some(UninstallPreflightResponse {
-                        related_apps: self.apps.get(2).cloned().into_iter().collect(),
-                        running_processes: vec![crate::bridge::RunningProcessInfo {
-                            pid: 9240,
-                            name: "AdobeIPCBroker".into(),
-                            exe_path: String::new(),
-                        }],
-                    });
-                }
-                self.advance_audit_step(420);
-            }
-            6 => self.request_audit_shot(ctx, "04_modal_confirm_bcu.png"),
-            7 => {
-                self.seed_audit_junk();
-                if let Some(ref mut m) = self.modal {
-                    m.stage = UninstallStage::ReviewJunkFiles;
-                }
-                self.advance_audit_step(250);
-            }
-            8 => self.request_audit_shot(ctx, "05_modal_junk_step1_files.png"),
-            9 => {
-                if let Some(ref mut m) = self.modal {
-                    m.files_deleted_count = 2;
-                    m.stage = UninstallStage::ReviewJunkRegistry;
-                }
-                self.advance_audit_step(250);
-            }
-            10 => self.request_audit_shot(ctx, "06_modal_junk_step2_registry.png"),
-            11 => {
-                self.modal = None;
+            11 => self.request_audit_shot(ctx, "06_win_cleaner.png"),
+            12 => {
                 self.section = Section::Tools;
                 self.advance_audit_step(250);
             }
-            12 => self.request_audit_shot(ctx, "07_tools_hub.png"),
-            13 => {
-                self.section = Section::Startup;
-                if let Some(first) = self
-                    .startup_items
-                    .iter()
-                    .find(|i| self.config.show_hidden_startup || i.in_task_manager)
-                {
-                    self.selected_startup_id = Some(first.id.clone());
-                }
-                self.advance_audit_step(250);
-            }
-            14 => self.request_audit_shot(ctx, "08_startup_manager.png"),
-            15 => {
-                self.section = Section::WinCleaner;
-                self.start_win_scan();
-                self.advance_audit_step(400);
-            }
-            16 => self.request_audit_shot(ctx, "08b_win_cleaner.png"),
-            17 => {
-                self.section = Section::Browsers;
-                self.start_browser_scan();
-                self.advance_audit_step(400);
-            }
-            18 => self.request_audit_shot(ctx, "08c_browser_cleaner.png"),
-            19 => {
-                self.confirm_delete_startup = None;
-                self.section = Section::Hunter;
-                self.seed_audit_hunter_resolved();
-                self.advance_audit_step(250);
-            }
-            20 => self.request_audit_shot(ctx, "09_hunter_command_center.png"),
-            21 => {
+            13 => self.request_audit_shot(ctx, "07_tools_hub.png"),
+            14 => {
                 self.section = Section::Settings;
                 self.advance_audit_step(250);
             }
-            22 => self.request_audit_shot(ctx, "10_settings_tab.png"),
-            23 => {
-                self.hunter_resolved = None;
-                self.hunter_resolving = false;
+            15 => self.request_audit_shot(ctx, "08_settings.png"),
+            16 => {
                 self.enter_hunter_mode(ctx);
                 self.hunter_dragging = true;
                 self.hunter_target = Some(HunterTargetInfo {
-                    kind: HunterRawKind::DesktopIcon,
-                    pid: 0,
-                    process_name: "Atalho da Área de Trabalho".into(),
-                    exe_path: String::new(),
-                    window_title: "Discord".into(),
-                    desktop_icon_name: Some("Discord.lnk".into()),
+                    kind: HunterRawKind::Window,
+                    pid: 4820,
+                    process_name: "chrome".into(),
+                    exe_path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                    window_title: "Google Chrome".into(),
+                    desktop_icon_name: None,
                     is_critical_system: false,
                 });
                 self.advance_audit_step(450);
             }
-            24 => self.request_audit_shot(ctx, "11_hunter_reticle_compact.png"),
-            25 => {
+            17 => self.request_audit_shot(ctx, "09_hunter_reticle_pill.png"),
+            18 => {
                 self.hunter_dragging = false;
-                self.switch_hunter_view(ctx, HunterViewMode::LockedHud);
+                self.switch_hunter_view(ctx, HunterViewMode::ActionMenu);
                 self.seed_audit_hunter_resolved();
                 self.advance_audit_step(450);
             }
-            26 => self.request_audit_shot(ctx, "12_hunter_locked_shortcut_hud.png"),
+            19 => self.request_audit_shot(ctx, "10_hunter_action_menu.png"),
             _ => {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -4277,9 +2674,18 @@ impl D4leteApp {
 }
 
 impl eframe::App for D4leteApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.hunter_active {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            let c = theme::current().canvas;
+            [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.theme_applied {
-            theme::apply_obsidian_theme(ctx);
+            theme::apply_theme(ctx, self.config.theme_mode);
             self.theme_applied = true;
         }
 
@@ -4287,6 +2693,8 @@ impl eframe::App for D4leteApp {
 
         if self.apps_loading
             || self.startup_loading
+            || self.enriching_signatures
+            || self.enriching_sizes
             || self.modal.is_some()
             || self.creating_restore_point
             || self.hunter_resolving
@@ -4304,52 +2712,60 @@ impl eframe::App for D4leteApp {
             return;
         }
 
-        theme::handle_frameless_resize(ctx, self.modal.is_none());
+        // Global drag-and-drop onto the main window (.lnk / .exe / folder matching)
+        if self.modal.is_none() {
+            let dropped: Option<String> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .first()
+                    .and_then(|f| f.path.as_ref().map(|p| p.to_string_lossy().to_string()))
+            });
+            if let Some(dp) = dropped {
+                self.resolve_hunter_manual_path(&dp);
+            }
+        }
+
+        theme::handle_frameless_resize(ctx, self.modal.is_none() && !self.history_modal_open);
 
         self.render_titlebar(ctx);
-        self.render_sidebar(ctx);
-        self.render_program_inspector(ctx);
-        self.render_bulk_bar(ctx);
 
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(theme::BG_OBSIDIAN).inner_margin(Margin::same(16)))
-            .show(ctx, |ui| match self.section {
-                Section::Programs => self.render_programs(ctx, ui),
-                Section::Startup => self.render_startup(ctx, ui),
-                Section::WinCleaner => self.render_win_cleaner(ctx, ui),
-                Section::Browsers => self.render_browser_cleaner(ctx, ui),
-                Section::Hunter => self.render_hunter_launchpad(ctx, ui),
-                Section::Tools => self.render_tools(ui),
-                Section::Settings => self.render_settings(ui),
-            });
+        let t = theme::tokens_ctx(ctx);
+        match self.section {
+            Section::Programs => self.render_programs_workstation(ctx, false),
+            Section::Hidden => self.render_programs_workstation(ctx, true),
+            other => {
+                let total_bytes: i64 = self.apps.iter().map(|a| effective_size(a, &self.extra_sizes).max(0)).sum();
+                self.render_status_bar(ctx, self.apps.len(), total_bytes);
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(t.canvas).inner_margin(Margin::same(16)))
+                    .show(ctx, |ui| match other {
+                        Section::Startup => self.render_startup(ctx, ui),
+                        Section::WinCleaner => self.render_win_cleaner(ctx, ui),
+                        Section::Browsers => self.render_browser_cleaner(ctx, ui),
+                        Section::Tools => self.render_tools(ui),
+                        Section::Settings => self.render_settings(ctx, ui),
+                        Section::Programs | Section::Hidden => unreachable!(),
+                    });
+            }
+        }
 
         self.render_uninstall_modal(ctx);
+        self.render_history_modal(ctx);
 
         // Toast overlay
         if let Some((msg, is_err, when)) = &self.toast {
             if when.elapsed() < Duration::from_secs(4) {
-                egui::Area::new(Id::new("toast_area"))
+                egui::Area::new(Id::new("d4_toast_area"))
                     .order(Order::Foreground)
-                    .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-18.0, -18.0))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -34.0))
                     .show(ctx, |ui| {
                         Frame::NONE
-                            .fill(if *is_err {
-                                Color32::from_rgb(45, 14, 18)
-                            } else {
-                                Color32::from_rgb(20, 20, 26)
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if *is_err {
-                                    theme::ACCENT_RED
-                                } else {
-                                    theme::BORDER_STRONG
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(14, 9))
+                            .fill(if *is_err { t.danger_soft } else { t.raised })
+                            .stroke(Stroke::new(1.0, if *is_err { t.danger_border } else { t.border_strong }))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(msg).size(12.0).color(Color32::WHITE));
+                                ui.label(RichText::new(msg).size(12.0).color(if *is_err { t.danger } else { t.text }));
                             });
                     });
                 ctx.request_repaint_after(Duration::from_millis(200));
@@ -4367,14 +2783,8 @@ impl eframe::App for D4leteApp {
 #[cfg(windows)]
 pub(crate) fn relaunch_elevated() -> bool {
     use std::os::windows::ffi::OsStrExt;
-
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let args: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|arg| arg != "--no-elevate")
-        .collect();
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--no-elevate").collect();
     let params = args
         .iter()
         .map(|arg| {
@@ -4388,13 +2798,8 @@ pub(crate) fn relaunch_elevated() -> bool {
         .join(" ");
 
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let file: Vec<u16> = exe
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
-
     let result = unsafe {
         windows_sys::Win32::UI::Shell::ShellExecuteW(
             std::ptr::null_mut(),
@@ -4430,26 +2835,10 @@ fn main() -> eframe::Result {
         }
     }
 
-    // Registry leftovers in HKEY_LOCAL_MACHINE can only be removed with an
-    // elevated token. Ask for elevation once, instead of silently failing later.
-    let automated = args.iter().any(|arg| arg == "--ui-audit" || arg == "--test-hunter");
-    let no_elevate = args.iter().any(|arg| arg == "--no-elevate");
+    let automated = args.iter().any(|a| a == "--ui-audit" || a == "--test-hunter");
+    let no_elevate = args.iter().any(|a| a == "--no-elevate");
     if !automated && !no_elevate && !hunter::is_elevated() {
-        if let Some(pos) = args.iter().position(|arg| arg == "--elevation-report") {
-            if let Some(report) = args.get(pos + 1) {
-                if relaunch_elevated() {
-                    return Ok(());
-                }
-                let _ = std::fs::write(report, "false");
-                return Ok(());
-            }
-        }
         if relaunch_elevated() {
-            return Ok(());
-        }
-    } else if let Some(pos) = args.iter().position(|arg| arg == "--elevation-report") {
-        if let Some(report) = args.get(pos + 1) {
-            let _ = std::fs::write(report, if hunter::is_elevated() { "true" } else { "false" });
             return Ok(());
         }
     }
@@ -4458,9 +2847,10 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("D4LETE")
             .with_icon(Arc::new(icons::build_app_icon()))
-            .with_inner_size([1220.0, 770.0])
+            .with_inner_size([1240.0, 780.0])
             .with_min_inner_size([960.0, 620.0])
             .with_decorations(false)
+            .with_transparent(true)
             .with_resizable(true),
         centered: true,
         ..Default::default()

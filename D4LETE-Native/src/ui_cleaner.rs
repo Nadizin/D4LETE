@@ -156,8 +156,8 @@ impl D4leteApp {
 
         // Action toolbar
         Frame::NONE
-            .fill(theme::BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::current().surface)
+            .stroke(Stroke::new(1.0_f32, theme::current().border))
             .corner_radius(CornerRadius::same(11))
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
@@ -279,8 +279,8 @@ impl D4leteApp {
         ui.add_space(10.0);
 
         Frame::NONE
-            .fill(theme::BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::current().surface)
+            .stroke(Stroke::new(1.0_f32, theme::current().border))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
@@ -294,7 +294,7 @@ impl D4leteApp {
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("Calculando arquivos temporários, caches e logs...")
-                                .color(theme::TEXT_SILVER),
+                                .color(theme::current().text_muted),
                         );
                     });
                 } else if self.win_items.is_empty() {
@@ -302,7 +302,7 @@ impl D4leteApp {
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("Clique em \"Analisar Windows\" para verificar espaço recuperável.")
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::current().text_faint),
                         );
                     });
                 } else {
@@ -326,16 +326,16 @@ impl D4leteApp {
                                     ui.label(
                                         RichText::new(grp.to_uppercase())
                                             .font(FontId::monospace(9.5))
-                                            .color(theme::TEXT_MUTED),
+                                            .color(theme::current().text_faint),
                                     );
 
                                     for item in items {
                                         let mut chk = self.win_selected.contains(&item.id);
                                         Frame::NONE
                                             .fill(if chk {
-                                                Color32::from_rgb(20, 22, 30)
+                                                theme::current().sunken
                                             } else {
-                                                theme::BG_CARD
+                                                theme::current().surface_subtle
                                             })
                                             .stroke(Stroke::new(
                                                 1.0_f32,
@@ -376,7 +376,7 @@ impl D4leteApp {
                                                                         RichText::new(&item.name)
                                                                             .size(12.5)
                                                                             .strong()
-                                                                            .color(Color32::WHITE),
+                                                                            .color(theme::current().text),
                                                                     )
                                                                     .truncate(),
                                                                 )
@@ -389,7 +389,7 @@ impl D4leteApp {
                                                                             &item.description,
                                                                         )
                                                                         .size(10.5)
-                                                                        .color(theme::TEXT_MUTED),
+                                                                        .color(theme::current().text_faint),
                                                                     )
                                                                     .truncate(),
                                                                 );
@@ -428,9 +428,9 @@ impl D4leteApp {
                                                                                     .size_bytes
                                                                                     > 0
                                                                                 {
-                                                                                    Color32::WHITE
+                                                                                    theme::current().text
                                                                                 } else {
-                                                                                    theme::TEXT_MUTED
+                                                                                    theme::current().text_faint
                                                                                 }),
                                                                         );
                                                                     },
@@ -442,7 +442,7 @@ impl D4leteApp {
                                                                         item.file_count
                                                                     ))
                                                                     .font(FontId::monospace(10.0))
-                                                                    .color(theme::TEXT_MUTED),
+                                                                    .color(theme::current().text_faint),
                                                                 );
 
                                                                 let (s_lbl, s_col) =
@@ -467,10 +467,10 @@ impl D4leteApp {
                                                                 ui.painter().rect(
                                                                     pr,
                                                                     CornerRadius::same(4),
-                                                                    Color32::from_rgb(24, 24, 32),
+                                                                    theme::current().sunken,
                                                                     Stroke::new(
                                                                         1.0_f32,
-                                                                        theme::BORDER_SUBTLE,
+                                                                        theme::current().border,
                                                                     ),
                                                                     StrokeKind::Inside,
                                                                 );
@@ -541,8 +541,8 @@ impl D4leteApp {
         ui.add_space(10.0);
 
         Frame::NONE
-            .fill(theme::BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::current().surface)
+            .stroke(Stroke::new(1.0_f32, theme::current().border))
             .corner_radius(CornerRadius::same(11))
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
@@ -644,8 +644,8 @@ impl D4leteApp {
         ui.add_space(10.0);
 
         Frame::NONE
-            .fill(theme::BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::current().surface)
+            .stroke(Stroke::new(1.0_f32, theme::current().border))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
@@ -659,7 +659,7 @@ impl D4leteApp {
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("Detectando perfis e caches de navegadores...")
-                                .color(theme::TEXT_SILVER),
+                                .color(theme::current().text_muted),
                         );
                     });
                 } else if self.browser_items.is_empty() {
@@ -667,7 +667,7 @@ impl D4leteApp {
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("Nenhum navegador suportado encontrado ou clique em \"Analisar Navegadores\".")
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::current().text_faint),
                         );
                     });
                 } else {
@@ -679,8 +679,8 @@ impl D4leteApp {
                                 ui.spacing_mut().item_spacing.y = 10.0;
                                 for b in self.browser_items.clone() {
                                     Frame::NONE
-                                        .fill(theme::BG_CARD)
-                                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                        .fill(theme::current().surface_subtle)
+                                        .stroke(Stroke::new(1.0_f32, theme::current().border))
                                         .corner_radius(CornerRadius::same(10))
                                         .inner_margin(Margin::same(12))
                                         .show(ui, |ui| {
@@ -691,7 +691,7 @@ impl D4leteApp {
                                                         RichText::new(&b.name)
                                                             .size(14.0)
                                                             .strong()
-                                                            .color(Color32::WHITE),
+                                                            .color(theme::current().text),
                                                     );
                                                     ui.label(
                                                         RichText::new(format!(
@@ -700,7 +700,7 @@ impl D4leteApp {
                                                             theme::format_bytes(b.total_size_bytes)
                                                         ))
                                                         .font(FontId::monospace(10.5))
-                                                        .color(theme::TEXT_MUTED),
+                                                        .color(theme::current().text_faint),
                                                     );
 
                                                     ui.with_layout(
@@ -776,9 +776,9 @@ impl D4leteApp {
                                                                 }
                                                             }
                                                             let lbl_col = if cat.safety == "safe" {
-                                                                Color32::WHITE
+                                                                theme::current().text
                                                             } else {
-                                                                theme::TEXT_SILVER
+                                                                theme::current().text_muted
                                                             };
                                                             ui.label(
                                                                 RichText::new(&cat.name)
@@ -800,9 +800,9 @@ impl D4leteApp {
                                                                         .color(if cat.size_bytes
                                                                             > 0
                                                                         {
-                                                                            theme::TEXT_SILVER
+                                                                            theme::current().text_muted
                                                                         } else {
-                                                                            theme::TEXT_MUTED
+                                                                            theme::current().text_faint
                                                                         }),
                                                                     );
                                                                 },

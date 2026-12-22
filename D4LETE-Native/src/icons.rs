@@ -59,7 +59,7 @@ pub fn draw_sliders(p: &Painter, rect: Rect, color: Color32) {
         let y = c.y + y_off;
         p.line_segment([pos2(c.x - w, y), pos2(c.x + w, y)], stroke);
         let kx = c.x + w * knob_t;
-        p.circle_filled(pos2(kx, y), 2.3_f32, Color32::from_rgb(16, 16, 20));
+        p.circle_filled(pos2(kx, y), 2.3_f32, crate::theme::current().surface);
         p.circle_stroke(pos2(kx, y), 2.3_f32, stroke);
     }
 }
@@ -74,7 +74,7 @@ pub fn draw_wrench(p: &Painter, rect: Rect, color: Color32) {
     p.circle_filled(
         pos2(head.x + s * 0.16, head.y - s * 0.16),
         s * 0.20,
-        Color32::from_rgb(14, 14, 18),
+        crate::theme::current().surface,
     );
 }
 

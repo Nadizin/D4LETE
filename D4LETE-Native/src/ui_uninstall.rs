@@ -18,8 +18,8 @@ impl D4leteApp {
     ) -> Option<JunkCleanMode> {
         let mut chosen: Option<JunkCleanMode> = None;
         Frame::NONE
-            .fill(Color32::from_rgb(15, 15, 20))
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::current().sunken)
+            .stroke(Stroke::new(1.0_f32, theme::current().border))
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(8, 3))
             .show(ui, |ui| {
@@ -28,7 +28,7 @@ impl D4leteApp {
                     ui.label(
                         RichText::new("Modo:")
                             .font(FontId::monospace(9.5))
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::current().text_faint),
                     );
                     for mode in [
                         JunkCleanMode::Seguro,
@@ -143,8 +143,8 @@ impl D4leteApp {
         ];
 
         Frame::NONE
-            .fill(Color32::from_rgb(13, 13, 18))
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::current().sunken)
+            .stroke(Stroke::new(1.0_f32, theme::current().border))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(12, 7))
             .show(ui, |ui| {
@@ -154,18 +154,18 @@ impl D4leteApp {
                         let active = step == *num;
                         let completed = step > *num;
                         let pill_bg = if active {
-                            theme::ACCENT_WHITE
+                            theme::current().accent
                         } else if completed {
                             Color32::from_rgba_unmultiplied(52, 211, 153, 28)
                         } else {
-                            theme::BG_CARD
+                            theme::current().surface_subtle
                         };
                         let txt_col = if active {
-                            theme::BG_OBSIDIAN
+                            theme::current().accent_fg
                         } else if completed {
                             theme::ACCENT_EMERALD
                         } else {
-                            theme::TEXT_MUTED
+                            theme::current().text_faint
                         };
 
                         Frame::NONE
@@ -173,11 +173,11 @@ impl D4leteApp {
                             .stroke(Stroke::new(
                                 1.0_f32,
                                 if active {
-                                    Color32::WHITE
+                                    theme::current().text
                                 } else if completed {
                                     Color32::from_rgba_unmultiplied(52, 211, 153, 85)
                                 } else {
-                                    theme::BORDER_SUBTLE
+                                    theme::current().border
                                 },
                             ))
                             .corner_radius(CornerRadius::same(6))
@@ -205,7 +205,7 @@ impl D4leteApp {
                             ui.label(
                                 RichText::new("──▶")
                                     .font(FontId::monospace(10.0))
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::current().text_faint),
                             );
                         }
                     }
@@ -272,7 +272,7 @@ fn junk_matches_search(item: &JunkItem, q: &str) -> bool {
 fn confidence_badge(conf: &str) -> (&'static str, Color32) {
     match conf {
         "VeryGood" => ("ALTA", theme::ACCENT_EMERALD),
-        "Good" => ("BOA", theme::TEXT_SILVER),
+        "Good" => ("BOA", theme::current().text_muted),
         "Questionable" => ("REVISAR", theme::ACCENT_AMBER),
         "Unknown" => ("BAIXA", Color32::from_rgb(192, 132, 252)),
         _ => ("RISCO", theme::ACCENT_RED),
@@ -537,7 +537,7 @@ fn render_reg_nodes(
                     };
                     ui.painter().add(Shape::convex_polygon(
                         points,
-                        theme::TEXT_MUTED,
+                        theme::current().text_faint,
                         Stroke::NONE,
                     ));
                 }
@@ -585,7 +585,7 @@ fn render_reg_nodes(
                     if node.item_id.is_some() {
                         theme::ACCENT_AMBER
                     } else {
-                        theme::TEXT_MUTED
+                        theme::current().text_faint
                     },
                 );
             }
@@ -599,9 +599,9 @@ fn render_reg_nodes(
             let color = if node.is_value {
                 Color32::from_rgb(192, 132, 252)
             } else if node.item_id.is_some() {
-                Color32::WHITE
+                theme::current().text
             } else {
-                theme::TEXT_SILVER
+                theme::current().text_muted
             };
             let label_response = ui
                 .allocate_ui_with_layout(
@@ -637,7 +637,7 @@ fn render_reg_nodes(
                         ui.label(
                             RichText::new(format!("({})", total))
                                 .font(FontId::monospace(8.5))
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::current().text_faint),
                         );
                     }
                 },
@@ -712,7 +712,7 @@ fn render_step_selection_row(
         ui.label(
             RichText::new(visible_label)
                 .size(10.5)
-                .color(theme::TEXT_MUTED),
+                .color(theme::current().text_faint),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if theme::secondary_button(ui, "Marcar tudo")
@@ -903,7 +903,7 @@ fn render_files_failure(
                 ui.label(
                     RichText::new(format!("Ex.: {} — {}", short_name, first_error))
                         .size(9.5)
-                        .color(theme::TEXT_SILVER),
+                        .color(theme::current().text_muted),
                 )
                 .on_hover_text(format!("{}\n{}", first_name, first_error));
                 ui.label(
@@ -911,7 +911,7 @@ fn render_files_failure(
                         "Dica: feche o jogo/launcher (Steam, Epic) antes de tentar de novo. A Lixeira de outro disco também pode recusar pastas grandes.",
                     )
                     .size(9.0)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::current().text_faint),
                 );
                 ui.horizontal(|ui| {
                     if theme::secondary_button(ui, "Dispensar").clicked() {
@@ -1030,8 +1030,8 @@ impl D4leteApp {
             .max(100.0);
 
         Frame::NONE
-            .fill(Color32::from_rgb(12, 12, 16))
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::current().sunken)
+            .stroke(Stroke::new(1.0_f32, theme::current().border))
             .corner_radius(CornerRadius::same(5))
             .inner_margin(Margin::symmetric(5, 2))
             .show(ui, |ui| {
@@ -1048,7 +1048,7 @@ impl D4leteApp {
                             ui.label(
                                 RichText::new("CAMINHO")
                                     .font(FontId::monospace(8.5))
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::current().text_faint),
                             );
                         },
                     );
@@ -1060,7 +1060,7 @@ impl D4leteApp {
                             ui.label(
                                 RichText::new("TAMANHO")
                                     .font(FontId::monospace(8.5))
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::current().text_faint),
                             );
                         },
                     );
@@ -1072,7 +1072,7 @@ impl D4leteApp {
                             ui.label(
                                 RichText::new("DATA")
                                     .font(FontId::monospace(8.5))
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::current().text_faint),
                             );
                         },
                     );
@@ -1084,7 +1084,7 @@ impl D4leteApp {
                             ui.label(
                                 RichText::new("CONFIANÇA")
                                     .font(FontId::monospace(8.5))
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::current().text_faint),
                             );
                         },
                     );
@@ -1117,7 +1117,7 @@ impl D4leteApp {
                         ui.label(
                             RichText::new(message)
                                 .size(12.5)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::current().text_faint),
                         );
                         ui.add_space(8.0);
                         if hidden > 0 && modal.clean_mode != JunkCleanMode::Avancado {
@@ -1142,9 +1142,9 @@ impl D4leteApp {
                         let selected = modal.selected_junk.contains(&item.id);
                         let mut checked = selected;
                         let fill = if selected {
-                            theme::BG_SELECTED
+                            theme::current().selection
                         } else if idx % 2 == 0 {
-                            theme::BG_CARD
+                            theme::current().surface_subtle
                         } else {
                             Color32::from_rgb(13, 13, 17)
                         };
@@ -1156,7 +1156,7 @@ impl D4leteApp {
                                 if selected {
                                     Color32::from_rgb(62, 66, 82)
                                 } else {
-                                    Color32::from_rgb(24, 24, 30)
+                                    theme::current().sunken
                                 },
                             ))
                             .corner_radius(CornerRadius::same(5))
@@ -1178,7 +1178,7 @@ impl D4leteApp {
                                         icons::draw_file(
                                             ui.painter(),
                                             icon_rect,
-                                            theme::TEXT_SILVER,
+                                            theme::current().text_muted,
                                         );
                                     }
                                     let path_response = ui
@@ -1192,9 +1192,9 @@ impl D4leteApp {
                                                         RichText::new(&item.name)
                                                             .font(FontId::monospace(10.0))
                                                             .color(if selected {
-                                                                Color32::WHITE
+                                                                theme::current().text
                                                             } else {
-                                                                theme::TEXT_SILVER
+                                                                theme::current().text_muted
                                                             }),
                                                     )
                                                     .truncate(),
@@ -1231,7 +1231,7 @@ impl D4leteApp {
                                                     item.size_bytes.max(0),
                                                 ))
                                                 .font(FontId::monospace(9.5))
-                                                .color(theme::TEXT_MUTED),
+                                                .color(theme::current().text_faint),
                                             );
                                         },
                                     );
@@ -1247,7 +1247,7 @@ impl D4leteApp {
                                                     &item.modified
                                                 })
                                                 .font(FontId::monospace(9.0))
-                                                .color(theme::TEXT_MUTED),
+                                                .color(theme::current().text_faint),
                                             );
                                         },
                                     );
@@ -1350,7 +1350,7 @@ impl D4leteApp {
                         all_files_count
                     ))
                     .size(10.0)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::current().text_faint),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -1361,7 +1361,7 @@ impl D4leteApp {
                             theme::format_bytes(total_size)
                         ))
                         .font(FontId::monospace(9.5))
-                        .color(theme::TEXT_SILVER),
+                        .color(theme::current().text_muted),
                     );
                 });
             });
@@ -1493,7 +1493,7 @@ impl D4leteApp {
                         ui.label(
                             RichText::new(message)
                                 .size(12.5)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::current().text_faint),
                         );
                         ui.add_space(8.0);
                         if hidden > 0 && modal.clean_mode != JunkCleanMode::Avancado {
@@ -1594,7 +1594,7 @@ impl D4leteApp {
                         selected_keys, total_keys, selected_values, total_values
                     ))
                     .font(FontId::monospace(9.5))
-                    .color(theme::TEXT_SILVER),
+                    .color(theme::current().text_muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -1603,13 +1603,13 @@ impl D4leteApp {
                             hidden
                         ))
                         .size(10.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::current().text_faint),
                     );
                 });
             });
             Frame::NONE
-                .fill(theme::BG_PANEL)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .fill(theme::current().surface)
+                .stroke(Stroke::new(1.0_f32, theme::current().border))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
@@ -1618,7 +1618,7 @@ impl D4leteApp {
                         ui.label(
                             RichText::new("Caminho:")
                                 .font(FontId::monospace(9.0))
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::current().text_faint),
                         );
                         let path = modal.reg_focused_path.clone();
                         let path_w = (ui.available_width() - 28.0).max(80.0);
@@ -1635,9 +1635,9 @@ impl D4leteApp {
                                         })
                                         .font(FontId::monospace(9.5))
                                         .color(if path.is_empty() {
-                                            theme::TEXT_MUTED
+                                            theme::current().text_faint
                                         } else {
-                                            theme::TEXT_SILVER
+                                            theme::current().text_muted
                                         }),
                                     )
                                     .truncate(),
@@ -1735,7 +1735,7 @@ impl D4leteApp {
             .frame(
                 Frame::NONE
                     .fill(Color32::from_rgb(10, 10, 13))
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
+                    .stroke(Stroke::new(1.0_f32, theme::current().border_strong))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(18)),
             )
@@ -1768,13 +1768,13 @@ impl D4leteApp {
                         RichText::new(header_title)
                             .size(15.5)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::current().text),
                     );
                     if !modal.title_override.is_empty() {
                         ui.label(
                             RichText::new(format!("•  {}", modal.title_override))
                                 .size(12.0)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::current().text_faint),
                         );
                     }
 
@@ -1817,7 +1817,7 @@ impl D4leteApp {
                     ui.label(
                         RichText::new(subtitle)
                             .size(10.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::current().text_faint),
                     );
                     ui.add_space(4.0);
                 }
@@ -1834,7 +1834,7 @@ impl D4leteApp {
                                 ))
                                 .size(12.0)
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(theme::current().text),
                             );
                             if modal.preflight_loading {
                                 ui.add_space(8.0);
@@ -1842,7 +1842,7 @@ impl D4leteApp {
                                 ui.label(
                                     RichText::new("Verificando processos e relacionados...")
                                         .size(11.0)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::current().text_faint),
                                 );
                             }
                         });
@@ -1856,8 +1856,8 @@ impl D4leteApp {
                                 ui.vertical(|ui| {
                                     for app in &modal.apps {
                                         Frame::NONE
-                                            .fill(theme::BG_CARD)
-                                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                            .fill(theme::current().surface_subtle)
+                                            .stroke(Stroke::new(1.0_f32, theme::current().border))
                                             .corner_radius(CornerRadius::same(7))
                                             .inner_margin(Margin::symmetric(10, 5))
                                             .show(ui, |ui| {
@@ -1869,7 +1869,7 @@ impl D4leteApp {
                                                             Label::new(
                                                                 RichText::new(&app.display_name)
                                                                     .size(12.0)
-                                                                    .color(Color32::WHITE),
+                                                                    .color(theme::current().text),
                                                             )
                                                             .truncate(),
                                                         );
@@ -1880,7 +1880,7 @@ impl D4leteApp {
                                                             ui.label(
                                                                 RichText::new(theme::format_bytes(app.estimated_size_bytes))
                                                                     .font(FontId::monospace(10.0))
-                                                                    .color(theme::TEXT_MUTED),
+                                                                    .color(theme::current().text_faint),
                                                             );
                                                             if app.is_protected {
                                                                 ui.label(
@@ -1910,7 +1910,7 @@ impl D4leteApp {
                             if !pre.running_processes.is_empty() || !pre.related_apps.is_empty() {
                                 ui.add_space(6.0);
                                 Frame::NONE
-                                    .fill(Color32::from_rgb(24, 19, 14))
+                                    .fill(theme::current().sunken)
                                     .stroke(Stroke::new(
                                         1.0_f32,
                                         Color32::from_rgba_unmultiplied(251, 191, 36, 95),
@@ -1959,7 +1959,7 @@ impl D4leteApp {
                                                     ui.label(
                                                         RichText::new("Relacionados:")
                                                             .size(11.0)
-                                                            .color(theme::TEXT_SILVER),
+                                                            .color(theme::current().text_muted),
                                                     );
                                                     for rel in pre.related_apps.iter().take(4) {
                                                         if theme::secondary_button(
@@ -1982,13 +1982,13 @@ impl D4leteApp {
                         ui.label(
                             RichText::new("OPÇÕES DE DESINSTALAÇÃO")
                                 .font(FontId::monospace(9.5))
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::current().text_faint),
                         );
                         ui.add_space(5.0);
 
                         Frame::NONE
-                            .fill(theme::BG_CARD)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .fill(theme::current().surface_subtle)
+                            .stroke(Stroke::new(1.0_f32, theme::current().border))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(14, 12))
                             .show(ui, |ui| {
@@ -2059,7 +2059,7 @@ impl D4leteApp {
                                 "O modo escolhido define quais sobras aparecem e já vêm marcadas nas etapas seguintes.",
                             )
                             .size(10.0)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::current().text_faint),
                         );
 
                         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
@@ -2118,7 +2118,7 @@ impl D4leteApp {
                                             "Alguns instaladores abrem janelas próprias ou removem arquivos e chaves em segundo plano. Só clique em \"Verificar Sobras\" depois que o programa terminar completamente de desinstalar para evitar erros com registros que ele mesmo apagou.",
                                         )
                                         .size(11.5)
-                                        .color(theme::TEXT_SILVER),
+                                        .color(theme::current().text_muted),
                                     );
                                 });
                             });
@@ -2126,8 +2126,8 @@ impl D4leteApp {
                         ui.add_space(10.0);
                         if let Some(ref r) = modal.result {
                             Frame::NONE
-                                .fill(theme::BG_CARD)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                .fill(theme::current().surface_subtle)
+                                .stroke(Stroke::new(1.0_f32, theme::current().border))
                                 .corner_radius(CornerRadius::same(9))
                                 .inner_margin(Margin::same(12))
                                 .show(ui, |ui| {
@@ -2141,7 +2141,7 @@ impl D4leteApp {
                                             ))
                                             .size(12.0)
                                             .strong()
-                                            .color(Color32::WHITE),
+                                            .color(theme::current().text),
                                         );
                                         ui.add_space(6.0);
                                         ScrollArea::vertical()
@@ -2165,7 +2165,7 @@ impl D4leteApp {
                                                         ui.label(
                                                             RichText::new(&item.name)
                                                                 .size(11.5)
-                                                                .color(Color32::WHITE),
+                                                                .color(theme::current().text),
                                                         );
                                                         if let Some(ref err) = item.error {
                                                             ui.label(
@@ -2247,7 +2247,7 @@ impl D4leteApp {
                                 .as_ref()
                                 .map(|p| p.message.as_str())
                                 .unwrap_or(fallback);
-                            ui.label(RichText::new(msg).size(13.5).strong().color(Color32::WHITE));
+                            ui.label(RichText::new(msg).size(13.5).strong().color(theme::current().text));
 
                             if let Some(ref p) = progress_ref {
                                 if p.total > 0 {
@@ -2317,8 +2317,8 @@ impl D4leteApp {
                     UninstallStage::Done => {
                         ui.add_space(8.0);
                         Frame::NONE
-                            .fill(theme::BG_CARD)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .fill(theme::current().surface_subtle)
+                            .stroke(Stroke::new(1.0_f32, theme::current().border))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
@@ -2333,7 +2333,7 @@ impl D4leteApp {
                                             ))
                                             .size(14.0)
                                             .strong()
-                                            .color(Color32::WHITE),
+                                            .color(theme::current().text),
                                         );
                                         if r.restore_point_created {
                                             ui.add_space(4.0);
@@ -2379,7 +2379,7 @@ impl D4leteApp {
                                             modal.clean_mode.label()
                                         ))
                                         .size(11.5)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::current().text_faint),
                                     );
 
                                     let remaining = modal.junk.len();
@@ -2420,7 +2420,7 @@ impl D4leteApp {
                                         ui.add_space(6.0);
                                         ui.label(
                                             RichText::new("Nenhum resíduo adicional foi detectado.")
-                                                .color(theme::TEXT_SILVER),
+                                                .color(theme::current().text_muted),
                                         );
                                     }
 
@@ -2430,7 +2430,7 @@ impl D4leteApp {
                                             ui.label(
                                                 RichText::new(format!("Backup .reg salvo em: {}", bp))
                                                     .font(FontId::monospace(10.5))
-                                                    .color(theme::TEXT_SILVER),
+                                                    .color(theme::current().text_muted),
                                             );
                                             if theme::secondary_button(ui, "Abrir Pasta").clicked() {
                                                 open_backup_dir = Some(bp.clone());
