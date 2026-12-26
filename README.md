@@ -52,14 +52,14 @@
 
 [![D4LETE Screenshot][product-screenshot]](https://github.com/Nadizin/D4LETE)
 
-O **D4LETE** é um desinstalador e utilitário de limpeza para Windows (`x64`) com interface em **Obsidian Black & Silver**, construído em **Rust (`eframe`/`egui`)** junto ao motor auxiliar **.NET 8 (`BcuBridge`)**.
+O **D4LETE** é um desinstalador e utilitário de limpeza para Windows (`x64`) com visual **Obsidian Black & Silver**, construído em **Rust (`eframe`/`egui`)** junto ao motor auxiliar **.NET 8 (`BcuBridge`)**.
 
-Ele reúne em um executável só o que normalmente exige vários programas separados:
-- **Desinstalador em fila**: lista programas tradicionais, Microsoft Store, jogos (Steam, Epic, Xbox) e entradas órfãs, com ordenação inteligente, modo silencioso e fallback para modo normal.
-- **Limpeza de sobras em 2 etapas**: primeiro exibe a tabela de arquivos e pastas (com caminho, tamanho, data e confiança) e depois a árvore expansível do Registro do Windows, nos modos **Seguro**, **Moderado** e **Avançado**, com envio para a Lixeira e backup `.reg` opcional.
+Na prática, ele reúne em um executável só o que normalmente exige vários programas separados:
+- **Desinstalador em fila**: lista programas tradicionais, Microsoft Store, jogos (Steam, Epic e Xbox) e entradas órfãs, com ordenação inteligente, modo silencioso e retorno para o modo normal quando necessário.
+- **Limpeza de sobras em 2 etapas**: exibe primeiro a tabela de arquivos e pastas (com caminho, tamanho, data e confiança) e depois a árvore expansível do Registro do Windows, nos modos **Seguro**, **Moderado** e **Avançado**, com envio para a Lixeira e backup `.reg` opcional.
 - **Gerenciador de inicialização**: controla itens de inicialização, tarefas agendadas e serviços.
-- **Limpeza do Windows e navegadores**: limpa `%TEMP%`, caches de miniaturas/shaders (DirectX, NVIDIA, AMD), logs, Lixeira, `ipconfig /flushdns` e dados de Chrome, Edge, Brave, Opera, Opera GX, Vivaldi e Firefox.
-- **Modo de Caça (Mirinha)**: mira flutuante para identificar e desinstalar/remover janelas, atalhos `.lnk`, ícones da área de trabalho e processos direto na tela.
+- **Limpeza do Windows e navegadores**: limpa `%TEMP%`, caches de miniaturas e shaders (DirectX, NVIDIA, AMD), logs, Lixeira, `ipconfig /flushdns` e dados de Chrome, Edge, Brave, Opera, Opera GX, Vivaldi e Firefox.
+- **Modo de Caça (Mirinha)**: mira flutuante para identificar e desinstalar ou remover janelas, atalhos `.lnk`, ícones da área de trabalho e processos direto na tela.
 
 <p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 
@@ -76,22 +76,22 @@ Ele reúne em um executável só o que normalmente exige vários programas separ
 ### Pré-requisitos
 
 - Windows 10 ou 11 (64-bit `x64`).
-- Privilégios de Administrador (solicitados ao abrir para conseguir editar `HKEY_LOCAL_MACHINE`).
+- Privilégios de Administrador, solicitados ao abrir para conseguir editar `HKEY_LOCAL_MACHINE`.
 
 ### Instalação
 
 Baixe na página de [Releases](https://github.com/Nadizin/D4LETE/releases):
-- **`D4LETE-v3.0.0-win-x64-Setup.exe`** — Instalador tradicional (Menu Iniciar, atalho opcional e desinstalador).
-- **`D4LETE-v3.0.0-win-x64-Portable.zip`** — Versão portátil (extraia e abra `D4LETE.exe`).
+- **`D4LETE-v3.0.0-win-x64-Setup.exe`**: instalador tradicional, com entrada no Menu Iniciar, atalho opcional e desinstalador.
+- **`D4LETE-v3.0.0-win-x64-Portable.zip`**: versão portátil, bastando extrair e abrir o `D4LETE.exe`.
 
-Ambos os pacotes já trazem todas as dependências embutidas (`self-contained win-x64`).
+Os dois pacotes já trazem todas as dependências embutidas (`self-contained win-x64`).
 
 <p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 
 ## Uso
 
 1. Abra o `D4LETE.exe` como Administrador.
-2. Escolha um ou mais programas para desinstalar (ou use a **Mirinha** para mirar em uma janela/atalho).
+2. Escolha um ou mais programas para desinstalar (ou use a **Mirinha** para apontar para uma janela ou atalho).
 3. Aguarde a tela **Aguardando Desinstalação** concluir o desinstalador oficial.
 4. Revise as sobras de arquivos e, em seguida, as chaves do Registro no nível desejado (**Seguro**, **Moderado** ou **Avançado**) antes de confirmar.
 
