@@ -1,6 +1,6 @@
 [package]
 name = "d4lete"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2021"
 
 [dependencies]
@@ -26,6 +26,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Controls",
   "Win32_UI_Shell",
+  "Win32_Security",
   "Win32_Security_WinTrust",
   "Win32_Security_Cryptography",
   "Win32_System_Registry",

@@ -330,25 +330,29 @@ fn effective_registry_ids(modal: &UninstallModalState, selected: &[String]) -> V
         .filter(|j| j.sub_kind == "reg_key")
         .map(|j| (j.id.as_str(), crate::registry_key_part(&j.name).0))
         .collect();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for item in selected_items {
         let (key_path, _) = crate::registry_key_part(&item.name);
+        let norm_key = key_path.trim_end_matches(['\\', '/']).to_ascii_lowercase();
         if item.sub_kind == "reg_value" {
-            if keys
-                .iter()
-                .any(|(_, key)| key.eq_ignore_ascii_case(key_path))
-            {
+            if keys.iter().any(|(_, key)| {
+                key.eq_ignore_ascii_case(key_path) || crate::path_is_child_of(key_path, key)
+            }) {
                 continue;
             }
-        } else if keys.iter().any(|(id, key)| {
-            *id != item.id
-                && (key.eq_ignore_ascii_case(key_path)
-                    || crate::path_is_child_of(key_path, key))
-        }) {
-            continue;
+        } else {
+            if keys.iter().any(|(id, key)| {
+                *id != item.id && crate::path_is_child_of(key_path, key)
+            }) {
+                continue;
+            }
+            if !seen_keys.insert(norm_key) {
+                continue;
+            }
         }
-        if seen.insert(item.id.clone()) {
+        if seen_ids.insert(item.id.clone()) {
             out.push(item.id.clone());
         }
     }
@@ -825,12 +829,16 @@ fn render_step_error(ui: &mut egui::Ui, modal: &mut UninstallModalState) {
             .inner_margin(Margin::symmetric(9, 4))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Falha na operação: {}", error))
-                            .size(10.5)
-                            .color(theme::ACCENT_RED),
+                ui.vertical(|ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("Falha na operação: {}", error))
+                                .size(10.5)
+                                .color(theme::ACCENT_RED),
+                        )
+                        .wrap(),
                     );
+                    ui.add_space(4.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if theme::secondary_button(ui, "Dispensar").clicked() {
                             modal.error = None;
@@ -2586,14 +2594,11 @@ impl D4leteApp {
                 m.stage = UninstallStage::ReviewJunkFiles;
             }
         } else if let Some(ids) = registry_action.delete_ids.take() {
-            let backup = if let Some(ref mut m) = self.modal {
+            if let Some(ref mut m) = self.modal {
                 m.stage = UninstallStage::CleaningJunkRegistry;
                 m.finish_after_registry_delete = registry_action.finish;
-                m.backup_registry
-            } else {
-                true
-            };
-            self.start_junk_delete(ids, true, backup);
+            }
+            self.start_junk_delete(ids, true, true);
         } else if registry_action.finish {
             if let Some(ref mut m) = self.modal {
                 m.stage = UninstallStage::Done;
@@ -2605,5 +2610,107 @@ impl D4leteApp {
             self.refresh_apps();
             self.refresh_startup();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reg_item(id: &str, name: &str, sub_kind: &str) -> JunkItem {
+        JunkItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            category: "Registro".to_string(),
+            kind: "registry".to_string(),
+            sub_kind: sub_kind.to_string(),
+            confidence: "VeryGood".to_string(),
+            confidence_raw: 10,
+            confidence_reasons: Vec::new(),
+            size_bytes: 0,
+            modified: String::new(),
+            app_name: "TestApp".to_string(),
+            details: String::new(),
+            recommended: true,
+        }
+    }
+
+    fn modal_with(items: Vec<JunkItem>) -> UninstallModalState {
+        UninstallModalState {
+            apps: Vec::new(),
+            stage: UninstallStage::ReviewJunkRegistry,
+            is_junk_only: false,
+            elevated: true,
+            title_override: String::new(),
+            silent: false,
+            clean_junk: true,
+            create_restore_point: false,
+            intelligent_sort: true,
+            simulate: false,
+            send_to_recycle_bin: true,
+            backup_registry: false,
+            auto_kill_processes: false,
+            retry_failed_quiet: false,
+            concurrent: false,
+            ignore_protection: false,
+            preflight_loading: false,
+            preflight: None,
+            result: None,
+            junk: items,
+            selected_junk: HashSet::new(),
+            clean_mode: JunkCleanMode::Moderado,
+            junk_search: String::new(),
+            reg_focused_path: String::new(),
+            reg_collapsed: HashSet::new(),
+            advance_after_files_delete: false,
+            finish_after_registry_delete: false,
+            pending_delete_ids: Vec::new(),
+            files_deleted_count: 0,
+            files_failed: Vec::new(),
+            registry_deleted_count: 0,
+            backup_path: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn effective_registry_ids_keeps_one_duplicate_key() {
+        let modal = modal_with(vec![
+            reg_item("j1", r"HKCU\Software\TestApp", "reg_key"),
+            reg_item("j2", r"hkcu\software\testapp\", "reg_key"),
+        ]);
+        let res = effective_registry_ids(&modal, &["j1".into(), "j2".into()]);
+        assert_eq!(res, vec!["j1".to_string()]);
+    }
+
+    #[test]
+    fn effective_registry_ids_collapses_children_and_values() {
+        let modal = modal_with(vec![
+            reg_item("parent", r"HKLM\SOFTWARE\TestApp", "reg_key"),
+            reg_item("child", r"HKLM\SOFTWARE\TestApp\Sub", "reg_key"),
+            reg_item("val_parent", r"HKLM\SOFTWARE\TestApp => InstallPath", "reg_value"),
+            reg_item("val_child", r"HKLM\SOFTWARE\TestApp\Sub => Version", "reg_value"),
+        ]);
+        let res = effective_registry_ids(
+            &modal,
+            &[
+                "parent".into(),
+                "child".into(),
+                "val_parent".into(),
+                "val_child".into(),
+            ],
+        );
+        assert_eq!(res, vec!["parent".to_string()]);
+    }
+
+    #[test]
+    fn effective_registry_ids_keeps_independent_items() {
+        let modal = modal_with(vec![
+            reg_item("k1", r"HKCU\Software\AppA", "reg_key"),
+            reg_item("v1", r"HKCU\Software\AppB => LastRun", "reg_value"),
+            reg_item("v2", r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run => AppA", "reg_value"),
+        ]);
+        let res = effective_registry_ids(&modal, &["k1".into(), "v1".into(), "v2".into()]);
+        assert_eq!(res, vec!["k1".to_string(), "v1".to_string(), "v2".to_string()]);
     }
 }

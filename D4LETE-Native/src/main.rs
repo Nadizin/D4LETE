@@ -1366,10 +1366,37 @@ impl D4leteApp {
                                     .collect();
                                 remove_deleted_junk(modal, &succeeded);
                                 if !failed_ids.is_empty() {
+                                    let first_fail = del.failed.first();
+                                    let first_name = first_fail
+                                        .and_then(|v| v.get("name"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    let first_err = first_fail
+                                        .and_then(|v| v.get("error"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
                                     modal.error = Some(if elevated {
-                                        format!("{} chave(s)/valor(es) não puderam ser removidos.", failed_ids.len())
+                                        if !first_name.is_empty() && !first_err.is_empty() {
+                                            format!(
+                                                "{} chave(s)/valor(es) não puderam ser removidos ({}: {}).",
+                                                failed_ids.len(),
+                                                first_name,
+                                                first_err
+                                            )
+                                        } else if !first_err.is_empty() {
+                                            format!(
+                                                "{} chave(s)/valor(es) não puderam ser removidos: {}",
+                                                failed_ids.len(),
+                                                first_err
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} chave(s)/valor(es) não puderam ser removidos.",
+                                                failed_ids.len()
+                                            )
+                                        }
                                     } else {
-                                        "Sem permissão de Administrador para alterar o Registro.".to_string()
+                                        "Sem permissão de Administrador para alterar o Registro. Abra o D4LETE como Administrador e tente novamente.".to_string()
                                     });
                                 }
                             }

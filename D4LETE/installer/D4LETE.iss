@@ -1,5 +1,5 @@
 #define MyAppName "D4LETE"
-#define MyAppVersion "3.0.0"
+#define MyAppVersion "3.0.1"
 #define MyAppPublisher "Nadizin"
 #define MyAppURL "https://github.com/Nadizin/D4LETE"
 #define MyAppExeName "D4LETE.exe"

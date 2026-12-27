@@ -719,6 +719,32 @@ pub fn open_in_explorer(path: &str) -> Result<(), String> {
 pub fn is_elevated() -> bool {
     #[cfg(windows)]
     {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 {
+                let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+                let mut ret_len: u32 = 0;
+                let ok = GetTokenInformation(
+                    token,
+                    TokenElevation,
+                    (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                    std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut ret_len,
+                );
+                CloseHandle(token);
+                if ok != 0 {
+                    return elevation.TokenIsElevated != 0;
+                }
+            }
+        }
+
+        // Fallback if OpenProcessToken fails unexpectedly
         use std::os::windows::process::CommandExt;
         std::process::Command::new("net")
             .args(["session"])

@@ -42,7 +42,7 @@ impl D4leteApp {
                             .color(t.text),
                     );
                     ui.label(
-                        RichText::new("v3.0")
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
                             .font(FontId::new(10.5, egui::FontFamily::Monospace))
                             .color(t.text_faint),
                     );

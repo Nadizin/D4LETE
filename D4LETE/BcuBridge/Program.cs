@@ -7,6 +7,8 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.AccessControl;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -20,6 +22,7 @@ using Klocman.IO;
 using Klocman.Native;
 using Klocman.Tools;
 using Microsoft.VisualBasic.FileIO;
+using Microsoft.Win32;
 using UninstallTools;
 using UninstallTools.Factory;
 using UninstallTools.Junk;
@@ -83,6 +86,13 @@ namespace BcuBridge
             if (args.Length > 0 && args[0] == "--test")
             {
                 WriteJson(new { ok = true, data = "BcuBridge ready" });
+                return 0;
+            }
+
+            if (args.Length > 0 && args[0] == "--self-test-registry")
+            {
+                RunRegistrySelfTest();
+                WriteJson(new { ok = true, data = "Registry self-test passed" });
                 return 0;
             }
 
@@ -1120,13 +1130,7 @@ namespace BcuBridge
             if (string.IsNullOrWhiteSpace(entry.RegistryPath))
                 throw new InvalidOperationException("Este item não possui entrada no registro para remover.");
 
-            var regPath = entry.RegistryPath.TrimEnd('\\', '/', ' ');
-            var parent = Path.GetDirectoryName(regPath);
-            var name = Path.GetFileName(regPath);
-            using var parentKey = RegistryTools.OpenRegistryKey(parent, true);
-            if (parentKey == null)
-                throw new InvalidOperationException("Sem permissão para abrir a chave pai no registro. Execute como Administrador.");
-            parentKey.DeleteSubKeyTree(name, false);
+            DeleteRegistryKeyRobust(entry.RegistryPath);
             CachedApps.Remove(id);
             return new { deleted = true };
         }
@@ -1394,6 +1398,386 @@ namespace BcuBridge
             return mapped;
         }
 
+        private static (string parent, string name) SplitRegistryPath(string fullPath)
+        {
+            var trimmed = (fullPath ?? string.Empty).Trim().TrimEnd('\\');
+            var idx = trimmed.LastIndexOf('\\');
+            if (idx < 0)
+                return (string.Empty, trimmed);
+            return (trimmed.Substring(0, idx), trimmed.Substring(idx + 1));
+        }
+
+        private static string HiveToCanonicalName(RegistryHive hive) => hive switch
+        {
+            RegistryHive.LocalMachine => "HKEY_LOCAL_MACHINE",
+            RegistryHive.CurrentUser => "HKEY_CURRENT_USER",
+            RegistryHive.ClassesRoot => "HKEY_CLASSES_ROOT",
+            RegistryHive.Users => "HKEY_USERS",
+            RegistryHive.CurrentConfig => "HKEY_CURRENT_CONFIG",
+            _ => hive.ToString()
+        };
+
+        private static bool TryParseRegistryPath(string fullPath, out RegistryHive hive, out string subPath)
+        {
+            hive = RegistryHive.CurrentUser;
+            subPath = string.Empty;
+            if (string.IsNullOrWhiteSpace(fullPath))
+                return false;
+
+            var trimmed = fullPath.Trim().TrimEnd('\\');
+            var idx = trimmed.IndexOf('\\');
+            var root = (idx < 0 ? trimmed : trimmed.Substring(0, idx)).ToUpperInvariant();
+            subPath = idx < 0 ? string.Empty : trimmed.Substring(idx + 1).TrimStart('\\');
+
+            switch (root)
+            {
+                case "HKEY_LOCAL_MACHINE":
+                case "HKLM":
+                    hive = RegistryHive.LocalMachine;
+                    return true;
+                case "HKEY_CURRENT_USER":
+                case "HKCU":
+                    hive = RegistryHive.CurrentUser;
+                    return true;
+                case "HKEY_CLASSES_ROOT":
+                case "HKCR":
+                    hive = RegistryHive.ClassesRoot;
+                    return true;
+                case "HKEY_USERS":
+                case "HKU":
+                case "HKUS":
+                    hive = RegistryHive.Users;
+                    return true;
+                case "HKEY_CURRENT_CONFIG":
+                case "HKCC":
+                    hive = RegistryHive.CurrentConfig;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static List<(RegistryHive hive, string subPath)> ExpandRegistryTargets(string fullPath)
+        {
+            var result = new List<(RegistryHive hive, string subPath)>();
+            if (!TryParseRegistryPath(fullPath, out var hive, out var subPath))
+                return result;
+
+            if (hive == RegistryHive.ClassesRoot && !string.IsNullOrEmpty(subPath))
+            {
+                result.Add((RegistryHive.CurrentUser, @"Software\Classes\" + subPath));
+                result.Add((RegistryHive.LocalMachine, @"SOFTWARE\Classes\" + subPath));
+            }
+            else
+            {
+                result.Add((hive, subPath));
+            }
+            return result;
+        }
+
+        private static bool RegistryKeyExistsExact(RegistryHive hive, string subPath)
+        {
+            if (string.IsNullOrEmpty(subPath))
+                return true;
+
+            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                try
+                {
+                    using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                    using var key = baseKey.OpenSubKey(subPath, false);
+                    if (key != null)
+                        return true;
+                }
+                catch (SecurityException) { return true; }
+                catch (UnauthorizedAccessException) { return true; }
+                catch { }
+            }
+            return false;
+        }
+
+        private static bool RegistryValueExistsExact(RegistryHive hive, string subPath, string valueName, out string exactName)
+        {
+            exactName = valueName ?? string.Empty;
+            var target = valueName ?? string.Empty;
+            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                try
+                {
+                    using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                    using var key = baseKey.OpenSubKey(subPath, false);
+                    if (key == null) continue;
+                    foreach (var n in key.GetValueNames())
+                    {
+                        if (string.Equals(n, target, StringComparison.OrdinalIgnoreCase))
+                        {
+                            exactName = n;
+                            return true;
+                        }
+                    }
+                    if (string.IsNullOrEmpty(target) && key.GetValue(string.Empty) != null)
+                    {
+                        exactName = string.Empty;
+                        return true;
+                    }
+                }
+                catch (SecurityException) { return true; }
+                catch (UnauthorizedAccessException) { return true; }
+                catch { }
+            }
+            return false;
+        }
+
+        private static bool TryRunRegDelete(string args, out string stderr)
+        {
+            stderr = string.Empty;
+            try
+            {
+                var psi = new ProcessStartInfo("reg.exe", args)
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using var proc = Process.Start(psi);
+                if (proc == null)
+                {
+                    stderr = "Falha ao iniciar reg.exe.";
+                    return false;
+                }
+                var errTask = proc.StandardError.ReadToEndAsync();
+                _ = proc.StandardOutput.ReadToEndAsync();
+                if (!proc.WaitForExit(10000))
+                {
+                    try { proc.Kill(); } catch { }
+                    stderr = "Tempo esgotado ao executar reg.exe.";
+                    return false;
+                }
+                stderr = (errTask.GetAwaiter().GetResult() ?? string.Empty).Trim();
+                return proc.ExitCode == 0;
+            }
+            catch (Exception ex)
+            {
+                stderr = ex.Message;
+                return false;
+            }
+        }
+
+        private static void DeleteRegistryKeyRobust(string fullRegKeyPath)
+        {
+            var targets = ExpandRegistryTargets(fullRegKeyPath);
+            if (targets.Count == 0)
+                throw new ArgumentException($"Caminho de Registro inválido: {fullRegKeyPath}");
+
+            string lastError = null;
+            foreach (var (hive, subPath) in targets)
+            {
+                if (string.IsNullOrEmpty(subPath))
+                    throw new InvalidOperationException("Remoção da raiz do Registro bloqueada por segurança.");
+
+                if (!RegistryKeyExistsExact(hive, subPath))
+                    continue;
+
+                var (parentSubPath, keyName) = SplitRegistryPath(subPath);
+                var canonicalFull = $"{HiveToCanonicalName(hive)}\\{subPath}";
+
+                foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+                {
+                    if (!RegistryKeyExistsExact(hive, subPath))
+                        break;
+
+                    try
+                    {
+                        using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                        if (string.IsNullOrEmpty(parentSubPath))
+                        {
+                            baseKey.DeleteSubKeyTree(keyName, false);
+                        }
+                        else
+                        {
+                            RegistryKey parent = null;
+                            try
+                            {
+                                parent = baseKey.OpenSubKey(parentSubPath, true);
+                            }
+                            catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException)
+                            {
+                                lastError = ex.Message;
+                                try
+                                {
+                                    parent = baseKey.OpenSubKey(
+                                        parentSubPath,
+                                        RegistryKeyPermissionCheck.ReadWriteSubTree,
+                                        RegistryRights.Delete | RegistryRights.EnumerateSubKeys | RegistryRights.QueryValues);
+                                }
+                                catch (Exception ex2)
+                                {
+                                    lastError = ex2.Message;
+                                }
+                            }
+
+                            if (parent != null)
+                            {
+                                using (parent)
+                                {
+                                    parent.DeleteSubKeyTree(keyName, false);
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        lastError = ex.Message;
+                    }
+                }
+
+                if (RegistryKeyExistsExact(hive, subPath))
+                {
+                    if (!TryRunRegDelete($"delete \"{canonicalFull}\" /f", out var regErr) && !string.IsNullOrWhiteSpace(regErr))
+                        lastError = regErr;
+                }
+            }
+
+            foreach (var (hive, subPath) in targets)
+            {
+                if (RegistryKeyExistsExact(hive, subPath))
+                {
+                    var canonicalFull = $"{HiveToCanonicalName(hive)}\\{subPath}";
+                    var detail = string.IsNullOrWhiteSpace(lastError)
+                        ? "permissão insuficiente ou chave protegida"
+                        : lastError;
+                    throw new IOException($"A chave '{canonicalFull}' permanece após a exclusão ({detail}).");
+                }
+            }
+        }
+
+        private static void DeleteRegistryValueRobust(string fullRegKeyPath, string valueName)
+        {
+            var targets = ExpandRegistryTargets(fullRegKeyPath);
+            if (targets.Count == 0)
+                throw new ArgumentException($"Caminho de Registro inválido: {fullRegKeyPath}");
+
+            string lastError = null;
+            foreach (var (hive, subPath) in targets)
+            {
+                if (!RegistryValueExistsExact(hive, subPath, valueName, out var exactName))
+                    continue;
+
+                var canonicalFull = $"{HiveToCanonicalName(hive)}\\{subPath}";
+
+                foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+                {
+                    if (!RegistryValueExistsExact(hive, subPath, valueName, out exactName))
+                        break;
+
+                    try
+                    {
+                        using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                        RegistryKey key = null;
+                        try
+                        {
+                            key = baseKey.OpenSubKey(subPath, true);
+                        }
+                        catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException)
+                        {
+                            lastError = ex.Message;
+                            try
+                            {
+                                key = baseKey.OpenSubKey(
+                                    subPath,
+                                    RegistryKeyPermissionCheck.ReadWriteSubTree,
+                                    RegistryRights.SetValue | RegistryRights.QueryValues);
+                            }
+                            catch (Exception ex2)
+                            {
+                                lastError = ex2.Message;
+                            }
+                        }
+
+                        if (key != null)
+                        {
+                            using (key)
+                            {
+                                key.DeleteValue(exactName, false);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        lastError = ex.Message;
+                    }
+                }
+
+                if (RegistryValueExistsExact(hive, subPath, valueName, out exactName))
+                {
+                    var args = string.IsNullOrEmpty(exactName)
+                        ? $"delete \"{canonicalFull}\" /ve /f"
+                        : $"delete \"{canonicalFull}\" /v \"{exactName}\" /f";
+                    if (!TryRunRegDelete(args, out var regErr) && !string.IsNullOrWhiteSpace(regErr))
+                        lastError = regErr;
+                }
+            }
+
+            foreach (var (hive, subPath) in targets)
+            {
+                if (RegistryValueExistsExact(hive, subPath, valueName, out _))
+                {
+                    var canonicalFull = $"{HiveToCanonicalName(hive)}\\{subPath}";
+                    var displayVal = string.IsNullOrEmpty(valueName) ? "(Padrão)" : valueName;
+                    var detail = string.IsNullOrWhiteSpace(lastError)
+                        ? "permissão insuficiente ou valor protegido"
+                        : lastError;
+                    throw new IOException($"O valor '{displayVal}' em '{canonicalFull}' permanece após a exclusão ({detail}).");
+                }
+            }
+        }
+
+        private static void RunRegistrySelfTest()
+        {
+            var rootSub = $@"Software\D4LETE_SelfTest_{Guid.NewGuid():N}";
+            var rootFull = $@"HKEY_CURRENT_USER\{rootSub}";
+            var slashSub = rootSub + @"\Slash/SubKey";
+            var slashFull = $@"HKEY_CURRENT_USER\{slashSub}";
+            try
+            {
+                using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64))
+                using (var rootKey = baseKey.CreateSubKey(rootSub, true))
+                {
+                    rootKey.SetValue("TestVal", "hello");
+                    rootKey.SetValue(string.Empty, "default-val");
+                    using var child = rootKey.CreateSubKey("Child", true);
+                    child.SetValue("Nested", 123);
+                    using var slash = rootKey.CreateSubKey("Slash/SubKey", true);
+                    slash.SetValue("K", "V");
+                }
+
+                DeleteRegistryValueRobust(rootFull, "TestVal");
+                if (RegistryValueExistsExact(RegistryHive.CurrentUser, rootSub, "TestVal", out _))
+                    throw new InvalidOperationException("Self-test failed: TestVal was not deleted.");
+
+                DeleteRegistryKeyRobust(slashFull);
+                if (RegistryKeyExistsExact(RegistryHive.CurrentUser, slashSub))
+                    throw new InvalidOperationException("Self-test failed: Slash/SubKey was not deleted.");
+
+                DeleteRegistryKeyRobust(rootFull);
+                if (RegistryKeyExistsExact(RegistryHive.CurrentUser, rootSub))
+                    throw new InvalidOperationException("Self-test failed: root test key was not deleted.");
+
+                // Idempotency check
+                DeleteRegistryKeyRobust(rootFull);
+            }
+            finally
+            {
+                try
+                {
+                    using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
+                    baseKey.DeleteSubKeyTree(rootSub, false);
+                }
+                catch { }
+            }
+        }
+
         private static object HandleDeleteJunk(JsonElement payload)
         {
             var ids = payload.GetProperty("ids").EnumerateArray().Select(x => x.GetString()).Where(x => x != null).ToList();
@@ -1446,60 +1830,11 @@ namespace BcuBridge
                     // Order is critical: RegistryValueJunk inherits from RegistryKeyJunk.
                     if (item is RegistryValueJunk rvj)
                     {
-                        using var roKey = RegistryTools.OpenRegistryKey(rvj.FullRegKeyPath, false);
-                        if (roKey == null)
-                        {
-                            CachedJunk.Remove(id);
-                            deleted++;
-                            continue;
-                        }
-                        var targetVal = rvj.ValueName ?? "";
-                        bool hasVal = roKey.GetValueNames().Any(n => string.Equals(n, targetVal, StringComparison.OrdinalIgnoreCase));
-                        if (!hasVal)
-                        {
-                            CachedJunk.Remove(id);
-                            deleted++;
-                            continue;
-                        }
-
-                        using var rwKey = RegistryTools.OpenRegistryKey(rvj.FullRegKeyPath, true);
-                        if (rwKey == null)
-                        {
-                            using var recheck = RegistryTools.OpenRegistryKey(rvj.FullRegKeyPath, false);
-                            if (recheck == null)
-                            {
-                                CachedJunk.Remove(id);
-                                deleted++;
-                                continue;
-                            }
-                            throw new UnauthorizedAccessException("Sem permissão de escrita na chave do Registro (execute como Administrador).");
-                        }
-                        rwKey.DeleteValue(rvj.ValueName, false);
+                        DeleteRegistryValueRobust(rvj.FullRegKeyPath, rvj.ValueName);
                     }
                     else if (item is RegistryKeyJunk rkj)
                     {
-                        if (!rkj.RegKeyExists())
-                        {
-                            CachedJunk.Remove(id);
-                            deleted++;
-                            continue;
-                        }
-
-                        using var parentKey = RegistryTools.OpenRegistryKey(rkj.RegKeyParentPath, true);
-                        if (parentKey == null)
-                        {
-                            if (!rkj.RegKeyExists())
-                            {
-                                CachedJunk.Remove(id);
-                                deleted++;
-                                continue;
-                            }
-                            throw new UnauthorizedAccessException("Sem permissão de Administrador para abrir a chave pai no Registro.");
-                        }
-
-                        parentKey.DeleteSubKeyTree(rkj.RegKeyName, false);
-                        if (rkj.RegKeyExists())
-                            throw new IOException("A chave do Registro permanece após a exclusão (permissão insuficiente ou chave protegida).");
+                        DeleteRegistryKeyRobust(rkj.FullRegKeyPath);
                     }
                     else if (item is FileSystemJunk fsj)
                     {
